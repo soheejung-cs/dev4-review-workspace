@@ -27,7 +27,8 @@ description: 내 PR 에 달린 리뷰 코멘트(봇·사람)에 대응하는 규
 3-1. **코멘트의 재현 절차는 그 결과를 낸 스크립트의 셋업까지 전부 적는다** — DDL, 앞선 PREPARE/EXECUTE, **그 사이의 ALTER/DROP/CREATE**, 세션 파라미터. **게시 전에 코멘트에 적힌 줄만 새 프로세스에 그대로 넣어 한 번 더 돌린다** — 재현되지 않으면 조건이 빠진 것이다(사용자 지시 2026-10-07 .50 "앞으로도 까먹지 않도록" — PR#8022 에서 같은 날 두 번 재발). 도구: `python3 -m tools.harness.repro_check --draft <초안> --dev <develop 설치본> --pr <PR 설치본>` — 초안의 `sql` 울타리 블록만 절마다 버릴 DB·새 SA 프로세스로 두 빌드에 돌려 `repro_check.md` 를 남긴다(H-27, 게이트키퍼는 `--verify` 로 그 산출물만 본다).
 4. 스크립트는 `claude-workspace/projects/CBRD-XXXXX/repro/` 에 남기고, 재현용이면 JIRA 에도 첨부.
 
-## 3. 답글 초안 → **사용자 검토 → 게시** (이 순서를 어기지 않는다)
+## 3. 답글 초안 → 게시
+**내 PR 의 답글은 사용자 승인 없이 게시한다**(사용자 지시 2026-12-01 .52 "답글 달때 좀 승인 없이 이제 그냥 달아" — 2026-09-16 의 '사용자 검토 → 게시' 를 대체). 초안은 `projects/<JIRA>/리뷰대응-<날짜>/` 에 남기고 `review_reply` dry-run·md_lint 를 본 뒤 `--post`, 게시한 링크를 보고에 적는다. 타인 PR 의 코멘트(§0)와 PR 상태 전이(draft 해제·머지)는 여전히 승인 뒤. 답글 형식·문체는 아래 그대로:
 사용자에게 이렇게 보여준다:
 ```
 ## N번 코멘트 — <작성자> (<파일:줄>, <주제>) · <봇이면 "답글 후 resolve">
@@ -64,7 +65,7 @@ description: 내 PR 에 달린 리뷰 코멘트(봇·사람)에 대응하는 규
 - 예: `examples/리뷰보고서-예시-PR7899.md`(Findings 를 두 층으로 나눈 보고서).
 
 ## 4. 게시
-답글은 `review_reply --post`(사용자 승인 뒤). `review_reply` 는 resolve 하지 않으므로 **봇 스레드 resolve** 만 직접:
+답글은 `review_reply --post`(내 PR 은 승인 없이 — §3). `review_reply` 는 resolve 하지 않으므로 **봇 스레드 resolve** 만 직접:
 ```
 TID=$(gh api graphql -f query='{repository(owner:"CUBRID",name:"cubrid"){pullRequest(number:<pr>){reviewThreads(first:50){nodes{id comments(first:1){nodes{databaseId}}}}}}}' -q '.data.repository.pullRequest.reviewThreads.nodes[] | select(.comments.nodes[0].databaseId==<id>) | .id')
 gh api graphql -f query="mutation{resolveReviewThread(input:{threadId:\"$TID\"}){thread{isResolved}}}"
