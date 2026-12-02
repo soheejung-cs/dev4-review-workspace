@@ -1,0 +1,13 @@
+{
+ "name": "reguvar const pred -- partition_is_reguvar_const () takes an arithmetic node for a constant only when the operands of its predicate (a CASE or IF condition) are constants too",
+ "file": "src/query/partition.c",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "watch": ["src/xasl/xasl_predicate.hpp", "src/query/regu_var.hpp"],
+ "fakes": "none: regu variables and predicates built by hand, nothing evaluated (TYPE_DBVAL/TYPE_POS_VALUE constants, TYPE_ATTR_ID without cache_dbvalp a column)",
+ "note": "",
+ "origin": {"pr": 8888, "jira": "CBRD-28561", "finding": "self-review contract suite", "reviewed_head": "e2b489662", "date": "2026-12-02"},
+ "requires": ["partition_is_reguvar_const"]
+}
