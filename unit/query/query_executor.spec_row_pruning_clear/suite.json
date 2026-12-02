@@ -1,0 +1,13 @@
+{
+ "name": "spec row pruning clear -- qexec_clear_access_spec_list () frees the per-row pruning context of every spec whatever except_trace says (the parallel aptr task clears its block with except_trace), and keeps parts and traces under except_trace",
+ "file": "src/query/query_executor.c",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "watch": ["src/query/partition.c", "src/query/xasl.h"],
+ "fakes": "partition_clear_spec_row_pruning () records the spec and frees/NULLs row_pruning like partition.c:4050-4057; scan_batch_keep_free (), scan_heap_scan_page_list_free (), pr_clear_value () do nothing. Specs calloc'd with s_id.type S_VALUES_SCAN and type TARGET_REGUVAL_LIST (empty cases), no predicates.",
+ "note": "head 76a596dd2 3/3 PASS; base 2c48c513d 1/3 -- the two cases with except_trace true FAIL (partition_clear_spec_row_pruning () called 0 times).",
+ "origin": {"pr": 8882, "jira": "CBRD-28555", "finding": "self-review contract suite", "reviewed_head": "76a596dd2", "date": "2026-12-02"},
+ "requires": ["qexec_clear_access_spec_list", "partition_clear_spec_row_pruning"]
+}
