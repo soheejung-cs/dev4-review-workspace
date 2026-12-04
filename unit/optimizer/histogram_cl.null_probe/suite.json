@@ -1,0 +1,28 @@
+{
+ "name": "CBRD-28239 NULL 상수는 히스토그램 키가 없다 — 값 없이 컴파일한 호스트 변수(형만 가진 NULL, db_bind_value_types)를 histogram_get_equal_selectivity·histogram_get_comp_selectivity 가 값 0 으로 조회하지 않고 실패(추정 미기록)한다. 묶인 값·합(NULL 건너뜀)·형 없는 NULL·VARCHAR NULL 은 그대로",
+ "file": "src/optimizer/histogram/histogram_cl.cpp",
+ "mode": "cs",
+ "seams": [
+  "histogram_init_reader_from_lhs"
+ ],
+ "test": "test.cpp",
+ "watch": [
+  "src/optimizer/histogram/histogram_cl.hpp",
+  "src/optimizer/histogram/histogram_reader.hpp",
+  "src/optimizer/histogram/histogram_reader.cpp",
+  "src/compat/db_vdb.c"
+ ],
+ "fakes": "가짜는 histogram_cl.equal_selectivity_sum 과 같은 이음매 하나(histogram_init_reader_from_lhs, 클래스 캐시 분기 제외). 진짜: histogram_extract_key·추정기·HistogramReader. 형만 가진 NULL 은 db_value_domain_init 결과를 필드로 만든다(type, is_null 1, payload 0). NUMERIC 은 base 에서 numeric_coerce_num_to_double(stub) 을 불러 abort 하므로 경계 목록에서 뺐다.",
+ "note": "전부 [contract]. 2026-12-04 PR#8911 head ac281f100 6/6, base fd397a53e 3/6 — 형만 가진 NULL 3건 FAIL = PR 이 고친 결함 재현(base 등호 0.0005 = 0 의 빈도 1/2000, x > NULL 0.9995 — PR 본문 표와 같다). 대조 3건은 양쪽 PASS.",
+ "origin": {
+  "pr": 8911,
+  "jira": "CBRD-28239",
+  "finding": "계약 suite(결함 없음) — 하네스 리뷰 3-1(c) 핵심 변경 함수 histogram_extract_key",
+  "comment": null,
+  "date": "2026-12-04"
+ },
+ "requires": [
+  "histogram_get_equal_selectivity",
+  "histogram_get_comp_selectivity"
+ ]
+}
