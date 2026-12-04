@@ -1,0 +1,13 @@
+{
+ "name": "do_create_partition_constraint — 새 파티션에 루트 INDEX/REVERSE INDEX 의 이름·방향 복사(ADD·REORGANIZE PARTITION, 뒤늦은 PARTITION BY)",
+ "file": "src/query/execute_schema.c",
+ "mode": "sa",
+ "seams": ["do_recreate_func_index_constr"],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "requires": ["do_create_partition_constraint"],
+ "watch": ["src/object/class_object.c", "src/object/class_object.h", "src/object/schema_manager.c"],
+ "fakes": "do_create_partition_constraint() 는 진짜(훅이 TU 지역 SM_PARTITION_ALTER_INFO 를 root_op 만 채워 부른다). au_fetch_class: partition 이 NULL 아닌 가짜 파티션 클래스. sm_add_constraint: 받은 이름(NULL 까지)·방향·fi 유무·MOP 를 기록. db_constraint_type(dbi.h 의 extern C 선언): REVERSE_INDEX→DB_CONSTRAINT_REVERSE_INDEX 그 밖은 INDEX. sm_ch_name: 상수. sm_save_function_index_info: 얕은 사본(문자열 NULL), sm_free_function_index_info: 아무것도 안 함. do_recreate_func_index_constr(seam): 호출 수만. classobj_find_cons_index2_col_type_list(base 전용, head 는 삭제): 테스트가 만든 B-tree 열 키 목록 — 실제는 통계의 key_type setdomain(함수 키는 col_id 자리, class_object.c base 4048-4111). 제약의 attributes 는 일반 열 뒤에 함수 인자 열(실제 create_or_drop_index_helper 3355-3363), asc_desc 는 property 에서 읽고 REVERSE 는 1 로 강제(class_object.c 3307-3320).",
+ "note": "PR#8862 head c9e13fadb 6/6 PASS 기대, base(f729ca4c2) 는 함수 인덱스 두 케이스가 FAIL(방향 밀림·이름 누락 = PR 이 고친 결함) — 일반·REVERSE·PARTITION BY·asc_desc NULL 은 base 도 같은 값(asc_desc NULL 케이스는 base 가 통계 키를 써서 다를 수 있음).",
+ "origin": {"pr": 8862, "finding": "contract (3-1c)", "comment": "https://github.com/CUBRID/cubrid/pull/8862", "date": "2026-12-04"}
+}
