@@ -1,0 +1,23 @@
+{
+ "name": "PR#8858 (CBRD-28448) tranlist 용 DDL 문장 텍스트를 다루는 두 요청 처리 함수의 계약 - stdes_set_query_start_info () (새 텍스트를 CS 밖에서 strdup, TR_TABLE_CS 쓰기 모드 안에서 포인터·query_start_time·tran_start_time(0 일 때만)·ddl_start_time 교체, 옛 텍스트는 CS 를 나온 뒤 해제, NULL 텍스트면 옛 텍스트를 버림)와 stdes_reset_query_start_info () (쓰기 모드 안에서 떼어 NULL·query_start_time 0·ddl_start_time 0, 나온 뒤 해제). 두 함수 모두 응답 1회.",
+ "requires": [
+  "stdes_set_query_start_info",
+  "stdes_reset_query_start_info"
+ ],
+ "file": "src/communication/network_interface_sr.cpp",
+ "mode": "server",
+ "seams": [],
+ "test": "test.cpp",
+ "watch": [
+  "src/transaction/log_impl.h",
+  "src/transaction/log_tran_table.c"
+ ],
+ "fakes": "다른 TU 가짜: or_unpack_string_nocopy (object_representation.c - *string 을 요청 버퍼 안으로 가리킴) = 테스트 요청 버퍼에 든 char * 를 그대로 돌려줌(NULL = 포장된 NULL 문자열) · csect_enter/csect_exit (critical_section.c; TR_TABLE_CS_ENTER/EXIT = log_impl.h:79-84 의 쓰기 모드) = cs 번호와 그 순간의 tdes->ddl_sql_user_text 를 기록 · log_get_clock_msec = 정해 둔 시각 · css_send_data_to_client = 응답 수. log_Gl 은 자동 stub, trantable.all_tdes 만 채워 LOG_FIND_TDES 가 읽게 한다. THREAD_ENTRY·LOG_TDES 는 0 으로 채운 원시 저장소(tran_index·conn_entry·tdes 네 필드). 누수는 glibc mallinfo ().uordblks 차(텍스트 4 KiB 패딩), 가짜 csect_enter 의 vector 는 reset () 에서 미리 reserve.",
+ "note": "2026-12-04 (.52) unitseam 직접 실행(release 빌드 트리 플래그): head c4558af15 7/7, base f4c1a8210(develop merge-base) 2/7 - FAIL S2(두 번째 SET 이 첫 텍스트 4,144 B 를 흘림 = PR 이 고친 누수), S3·R1(TR_TABLE_CS 없음), S4(NULL 텍스트가 옛 텍스트를 남김 + 누수), D1(ddl_start_time 필드 없음) - 모두 PR TO-BE. 변이 mut_no_free_old.diff(head 에서 SET 의 옛 텍스트 해제 삭제) -> S2·S4 FAIL, 나머지 PASS. logtb_clear_tdes () 의 같은 교체(커밋 3)는 이 suite 밖 - 함수가 커서 seam 이 많다(정적 확인만).",
+ "origin": {
+  "pr": 8858,
+  "jira": "CBRD-28448",
+  "head": "c4558af15f48bd976bc81245a3b87482a645b5ac",
+  "base": "f4c1a8210"
+ }
+}
