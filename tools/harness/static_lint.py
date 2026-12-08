@@ -1118,6 +1118,8 @@ def _find_style_fns(ctx) -> Dict[str, int]:
         for st in (body.named_children if body is not None else []):
             if st.type not in LOOPS:
                 continue
+            if st.type == 'for_statement' and st.child_by_field_name('condition') is None:
+                continue                                    # 끝 조건 없는 for (;;) 는 해시 탐사(버킷을 따라가다 빈 칸에서 끝난다) — 선형 탐색이 아니다
             lb = _loop_body(st)
             hit = False
             for n in _walk(lb) if lb is not None else []:

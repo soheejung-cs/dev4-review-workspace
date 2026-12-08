@@ -177,12 +177,30 @@ find_slot (const int *ids, int n, int id)
   return -1;
 }
 
+static int
+probe_slot (const int *ids, unsigned int mask, int id, unsigned int h)
+{
+  unsigned int i;
+
+  for (i = h & mask;; i = (i + 1) & mask)
+    {
+      if (ids[i] == id || ids[i] == 0)
+	{
+	  return (int) i;
+	}
+    }
+}
+
 int
 sum_rows (const int *ids, int n, const int *want, int m)
 {
   int i, j, s = 0;
 
   s += find_slot (ids, n, want[0]);
+  for (i = 0; i < m; i++)
+    {
+      s += probe_slot (ids, 7, want[i], (unsigned int) want[i]);
+    }
   for (i = 0; i < m; i++)
     {
       s += find_slot (ids, n, want[i]);
@@ -329,7 +347,7 @@ class StaticLintTest(unittest.TestCase):
         self.assertIn('`q`', uc[0]['claim'])
 
     def test_loop_linear_lookup(self):
-        # sum_rows: 반복 안의 find_slot 호출 하나(반복 밖 호출은 넘김), `j < i` 안쪽 반복 하나(`j < n` 은 넘김)
+        # sum_rows: 반복 안의 find_slot 호출 하나(반복 밖 호출·해시 탐사 probe_slot 은 넘김), `j < i` 안쪽 반복 하나(`j < n` 은 넘김)
         ll = self.by.get('loop-linear-lookup', [])
         self.assertEqual(len(ll), 2, ll)
         self.assertTrue(any('`find_slot ()`' in f['claim'] for f in ll), ll)
