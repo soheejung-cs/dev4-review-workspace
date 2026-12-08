@@ -160,6 +160,55 @@ HEAD_C = BASE_C.replace("""  *out = (short) d;
   float_numeric_db_value_div (p, q, r);
   return s + (int) y;""")
 
+# loop-linear-lookup: 찾기 꼴 함수(find_slot)를 반복 안에서 부르는 것, 앞 원소 전부와 견주는 안쪽 반복 — 반복 밖의 호출·독립된 두 반복은 넘김
+HEAD_C += """
+static int
+find_slot (const int *ids, int n, int id)
+{
+  int i;
+
+  for (i = 0; i < n; i++)
+    {
+      if (ids[i] == id)
+	{
+	  return i;
+	}
+    }
+  return -1;
+}
+
+int
+sum_rows (const int *ids, int n, const int *want, int m)
+{
+  int i, j, s = 0;
+
+  s += find_slot (ids, n, want[0]);
+  for (i = 0; i < m; i++)
+    {
+      s += find_slot (ids, n, want[i]);
+    }
+  for (i = 0; i < m; i++)
+    {
+      for (j = 0; j < i; j++)
+	{
+	  if (want[j] == want[i])
+	    {
+	      break;
+	    }
+	}
+      s += j;
+    }
+  for (i = 0; i < m; i++)
+    {
+      for (j = 0; j < n; j++)
+	{
+	  s += ids[j];
+	}
+    }
+  return s;
+}
+"""
+
 TMPL = """template <int DST, typename T>
 static bool
 range_ok (T number)
@@ -278,6 +327,15 @@ class StaticLintTest(unittest.TestCase):
         uc = self.by.get('unchecked-divisor-call', [])
         self.assertEqual(len(uc), 1, uc)
         self.assertIn('`q`', uc[0]['claim'])
+
+    def test_loop_linear_lookup(self):
+        # sum_rows: 반복 안의 find_slot 호출 하나(반복 밖 호출은 넘김), `j < i` 안쪽 반복 하나(`j < n` 은 넘김)
+        ll = self.by.get('loop-linear-lookup', [])
+        self.assertEqual(len(ll), 2, ll)
+        self.assertTrue(any('`find_slot ()`' in f['claim'] for f in ll), ll)
+        self.assertTrue(any('`i` 까지' in f['claim'] for f in ll), ll)
+        for f in ll:
+            self.assertEqual((f['category'], f['severity'], f['importance'], f['rule_ids']), ('성능 검토', 'question', '낮음', ['PRIO-01']))
 
     def test_template_guard_and_inline(self):
         st = {}

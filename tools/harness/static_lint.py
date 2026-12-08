@@ -27,6 +27,9 @@
                           실수 나눗셈은 트랩이 없어(FP 예외를 켜는 코드가 없다) 뺀다. 변경 줄만, 확인 질문. 매크로 안 나눗셈은 못 본다
                           (GIMPLE 판 — claude-workspace projects/CBRD-28024/스윕/gimple_divs/ — 은 저장소 전수용으로 남김).
   unchecked-divisor-call  나눌 수 0 을 호출자에 맡기는 함수(float_numeric_db_value_div·float_numeric_div_fast)의 새 호출 — 같은 질문(H-166).
+  loop-linear-lookup      바뀐 줄의 반복이 한 번 돌 때마다 입력 크기만큼 다시 도는 두 꼴 — 바깥 반복의 유도 변수까지 도는 안쪽 반복(`j < i`:
+                          원소마다 앞 원소 전부), 반복 안의 선형 탐색 호출(같은 파일의 찾기 꼴 함수·KNOWN_LINEAR). 성능 검토 질문(PRIO-01),
+                          상한이 작고 고정이면 그 근거를 답하게 한다(2026-12 전수 검증 E3·E9, 사용자 지시 2026-12-08).
   join-shape-checklist    카디널리티·선택도 모델 함수가 바뀌면 조인 형상 체크리스트를 테스트 제안으로 싣는다 — preamble 의
                           「자동 finding」 절로 리뷰 단계에 주입된다(META-REVIEW PR#7937 → H-33). 파이프라인에서만.
 
@@ -61,8 +64,10 @@ from .codegraph import TS_LIB, _normalize_split_headers
 
 SRC_EXT = ('.c', '.cpp', '.cc', '.cxx', '.h', '.hpp', '.hh')
 CHECKERS = ('fp-range-outside', 'discarded-status', 'error-path-continues', 'untracked-aligned-alloc', 'comment-fallthrough',
-            'errid-warning-gap', 'numeric-path-switch', 'var-divisor', 'unchecked-divisor-call', 'join-shape-checklist')
-DIFF_ONLY = {'error-path-continues', 'untracked-aligned-alloc', 'comment-fallthrough', 'errid-warning-gap', 'var-divisor', 'unchecked-divisor-call'}      # 선재분까지 내면 저장소 전체의 관행을 다시 리뷰하게 된다
+            'errid-warning-gap', 'numeric-path-switch', 'var-divisor', 'unchecked-divisor-call', 'loop-linear-lookup',
+            'join-shape-checklist')
+DIFF_ONLY = {'error-path-continues', 'untracked-aligned-alloc', 'comment-fallthrough', 'errid-warning-gap', 'var-divisor', 'unchecked-divisor-call',
+             'loop-linear-lookup'}      # 선재분까지 내면 저장소 전체의 관행을 다시 리뷰하게 된다
 # error-path-continues 의 '블록을 빠져나가 계속'·'반복 끝' 은 develop 표본(2026-10-28, 15건)에서 대부분 의도된 '기록하고 계속'(정리 후 반환·
 # 일관성 검사기의 전수 수집)이었다 — 파이프라인에서는 지적으로 내지 않고 static_lint.json 의 notes 에만 남긴다
 NOTE_ONLY = {'fall-through', 'loop-end'}
@@ -1063,9 +1068,134 @@ def check_unchecked_div_call(ctx: FileCtx, f: Fn, stats) -> List[Hit]:
     return out
 
 
+# ------------------------------------------------------------------ checker 9: loop-linear-lookup (2026 머지 PR 전수 검증 E3·E9, 사용자 지시 2026-12-08)
+# 반복 안에서 입력 크기만큼 다시 도는 일 — 알고리즘 비용이 곱이 되는 두 꼴만 잡는다(정밀도 우선, 나머지는 사람이 읽는다):
+#   triangular : 바깥 반복의 유도 변수까지 도는 안쪽 반복(`for (j = 0; j < i; j++)`, `for (prev = head; prev != elem; …)`) — 원소마다 앞 원소 전부
+#                (qo_all_some_in_selectivity 의 IN 목록 중복 검사: N²/2 번 비교)
+#   lookup-call: 반복 안에서 '선형 탐색 함수' 를 부른다 — 같은 파일의 찾기 꼴 함수(반복 안에서 비교하고 return)나 알려진 선형 함수
+#                (scan_ftab_partition_multi 가 행마다·열마다 heap_attrinfo_access → heap_attrvalue_locate: 행당 열 수²/2)
+LOOPS = ('for_statement', 'while_statement', 'do_statement', 'for_range_loop')
+# 저장소에서 선형으로 확인한 함수(호출 한 번이 목록·배열 길이에 비례) — 반복 안의 호출이 곱이 된다
+KNOWN_LINEAR = {'heap_attrinfo_access': 'heap_attrvalue_locate () 로 attr_info->values 를 attrid 로 선형 탐색',
+                'heap_attrvalue_locate': 'attr_info->values 를 attrid 로 선형 탐색',
+                'pt_length_of_list': '목록을 끝까지 걷는다', 'parser_append_node': '목록 끝을 찾아 걷는다(반복 안의 append 는 N²)',
+                'pt_get_end_path_node': '경로를 끝까지 걷는다', 'sm_att_id': '속성 목록을 이름으로 선형 탐색',
+                'db_get_attribute': '속성 목록을 이름으로 선형 탐색', 'strlen': '문자열을 끝까지 읽는다'}
+FIND_STYLE_MAX_LINES = 60
+
+
+def _loop_body(n):
+    return n.child_by_field_name('body')
+
+
+def _update_vars(ctx, loop) -> set:
+    """for 문의 갱신절에서 바뀌는 변수(`i++`, `p = p->next`). while·do 는 조건절의 식별자 중 본문에서 대입되는 것."""
+    out = set()
+    if loop.type == 'for_statement':
+        up = loop.child_by_field_name('update')
+        for n in _walk(up) if up is not None else []:
+            if n.type == 'update_expression':
+                a = n.child_by_field_name('argument')
+                if a is not None and a.type == 'identifier':
+                    out.add(text(ctx.src, a))
+            elif n.type == 'assignment_expression':
+                l = n.child_by_field_name('left')
+                if l is not None and l.type == 'identifier':
+                    out.add(text(ctx.src, l))
+    return out
+
+
+def _find_style_fns(ctx) -> Dict[str, int]:
+    """같은 파일의 '찾기 꼴' 함수: 짧고, 본문 바로 아래 반복 안에서 if 로 비교한 뒤 return 한다. 이름 → 시작 줄."""
+    cached = getattr(ctx, '_find_style', None)
+    if cached is not None:
+        return cached
+    out = {}
+    for f in ctx.fns:
+        if f.end - f.start > FIND_STYLE_MAX_LINES:
+            continue
+        body = f.node.child_by_field_name('body')
+        for st in (body.named_children if body is not None else []):
+            if st.type not in LOOPS:
+                continue
+            lb = _loop_body(st)
+            hit = False
+            for n in _walk(lb) if lb is not None else []:
+                if n.type in LOOPS:
+                    break                                   # 안쪽에 또 반복이 있으면 단순 탐색이 아니다
+                if n.type == 'return_statement':
+                    p = n.parent
+                    while p is not None and p is not lb and p.type != 'if_statement':
+                        p = p.parent
+                    if p is not None and p.type == 'if_statement':
+                        hit = True
+                        break
+            if hit:
+                out[f.name.split('::')[-1]] = f.start
+                break
+    ctx._find_style = out
+    return out
+
+
+def check_loop_lookup(ctx: FileCtx, f: Fn, stats) -> List[Hit]:
+    body = f.node.child_by_field_name('body')
+    if body is None:
+        return []
+    finders = _find_style_fns(ctx)
+    me = f.name.split('::')[-1]
+    out, seen = [], set()
+    for lo in _walk(body):
+        if lo.type not in LOOPS:
+            continue
+        lb = _loop_body(lo)
+        if lb is None:
+            continue
+        ovars = _update_vars(ctx, lo)
+        for n in _walk(lb):
+            if n.type in LOOPS and ovars:
+                cond = n.child_by_field_name('condition')
+                ctext = text(ctx.src, cond) if cond is not None else ''
+                ivars = _update_vars(ctx, n)
+                bound = sorted(v for v in ovars if v not in ivars and re.search(r'(?<![\w.>])%s(?![\w(\[])' % re.escape(v), ctext)
+                               and re.search(r'[<>!]=?\s*%s\b|\b%s\s*[<>!]=?' % (re.escape(v), re.escape(v)), ctext))
+                if bound and ivars:
+                    key = ('tri', n.start_point[0])
+                    if key not in seen:
+                        seen.add(key)
+                        out.append(Hit('loop-linear-lookup', ctx.rel, n.start_point[0] + 1, f.name,
+                                       '안쪽 반복이 바깥 반복의 `%s` 까지 돈다: %s' % (bound[0], ctext.strip()[:80]), 'low',
+                                       facts={'kind': 'triangular', 'outer_var': bound[0], 'cond': ctext.strip()[:120],
+                                              'outer_line': lo.start_point[0] + 1}))
+            elif n.type == 'call_expression':
+                fn = n.child_by_field_name('function')
+                name = text(ctx.src, fn).split('::')[-1] if fn is not None and fn.type in ('identifier', 'qualified_identifier') else ''
+                if not name or name == me:
+                    continue
+                why = KNOWN_LINEAR.get(name) or ('같은 파일의 찾기 꼴 함수(:%d) — 반복 안에서 비교하고 return' % finders[name] if name in finders else None)
+                if why is None:
+                    continue
+                if name == 'strlen':
+                    # 반복 조건절의 strlen 만(본문 안의 한 번짜리 strlen 은 흔하고 싸다)
+                    p, in_cond = n.parent, False
+                    while p is not None and p is not lo:
+                        p = p.parent
+                    c0 = lo.child_by_field_name('condition')
+                    in_cond = c0 is not None and c0.start_byte <= n.start_byte < c0.end_byte
+                    if not in_cond:
+                        continue
+                key = ('call', n.start_point[0], name)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(Hit('loop-linear-lookup', ctx.rel, n.start_point[0] + 1, f.name,
+                                   '반복 안에서 선형 탐색 `%s ()` 호출' % name, 'low',
+                                   facts={'kind': 'lookup-call', 'callee': name, 'callee_why': why, 'outer_line': lo.start_point[0] + 1}))
+    return out
+
+
+
 RUN = {'fp-range-outside': check_fp_range, 'discarded-status': check_discarded, 'error-path-continues': check_error_path,
        'untracked-aligned-alloc': check_aligned, 'comment-fallthrough': check_fallthrough, 'errid-warning-gap': check_errid_gap,
-       'var-divisor': check_var_divisor, 'unchecked-divisor-call': check_unchecked_div_call}
+       'var-divisor': check_var_divisor, 'unchecked-divisor-call': check_unchecked_div_call, 'loop-linear-lookup': check_loop_lookup}
 
 
 def scan_file(rel: str, raw: bytes, gs: GitSrc, checkers, stats, only_lines=None, resolve=None) -> List[Hit]:
@@ -1146,6 +1276,14 @@ def _anchor(changed_lines, start, end, want):
 
 
 TEXT = {
+    'loop-linear-lookup': dict(
+        claim='{what} — 반복 횟수와 탐색 길이가 곱해진다({shape})',
+        why=('이 반복(:{outer_line})은 한 번 돌 때마다 입력 크기에 비례하는 일을 다시 한다 — {detail}. 입력이 커지면 비용이 제곱으로 는다: '
+             'IN 목록 원소마다 앞 원소 전부와 비교한 중복 검사(qo_all_some_in_selectivity, N²/2), 통계 스캔이 행마다·열마다 '
+             'heap_attrinfo_access () 로 값 배열을 다시 찾은 것(scan_ftab_partition_multi, 행당 열 수²/2)이 이 꼴이었다(2026-12 전수 검증 E3·E9). '
+             '작은 입력에서는 보이지 않아 측정·TC 로는 걸리지 않는다. 성능규칙집 19장 우선순위 1번(알고리즘 복잡도를 먼저 낮춘다).'),
+        proposal=('입력 크기의 상한을 먼저 본다 — 상한이 작고 고정이면(예: 인덱스 열 수) 그대로 두고 그 근거를 답한다. 커질 수 있으면: '
+                  '{fix} 바꾼 뒤에는 입력 크기를 2배씩 늘려 시간이 2배로만 느는지 잰다(제곱이면 4배).')),
     'fp-range-outside': dict(
         claim='`{arg}`(실수)를 바깥 꼴 범위 검사 `{macro}` 로 거른다 — NaN 이 이 검사를 통과해 정수 좁힘이 정의되지 않은 동작(UB)이 된다',
         why=('바깥 꼴(`x > MAX || x < MIN`)은 NaN 이면 두 비교가 모두 거짓이라 "범위 안" 으로 판정한다. 그 뒤 정수로 좁히는 캐스트는 '
@@ -1233,6 +1371,17 @@ def _finding(h: Hit, layer: str, line: int, pre: bool, base_ev: Optional[str]) -
     elif h.checker == 'unchecked-divisor-call':
         kw = dict(callee=fx['callee'], divisor=fx['divisor'])
         ver = '`%s` 는 나눌 수 0 을 검사하지 않는다(numeric_opfunc.c, 0 나눗셈 스윕) — 둘째 인자 `%s`' % (fx['callee'], fx['divisor'])
+    elif h.checker == 'loop-linear-lookup':
+        if fx['kind'] == 'triangular':
+            kw = dict(what='안쪽 반복이 바깥 반복의 `%s` 까지 돈다(`%s`)' % (fx['outer_var'], fx['cond'][:60]), shape='원소마다 앞 원소 전부, N²/2',
+                      detail='안쪽 반복의 끝이 바깥 반복의 위치라 원소 i 가 앞의 i 개를 다시 훑는다', outer_line=fx['outer_line'],
+                      fix='정렬된 입력이면 이웃끼리만 비교하고, 아니면 해시 집합(또는 정렬 후 이웃 비교)으로 한 번에 모은다.')
+            ver = '안쪽 반복 조건 `%s` 가 바깥 반복(:%d)의 유도 변수 `%s` 를 끝으로 쓴다' % (fx['cond'][:80], fx['outer_line'], fx['outer_var'])
+        else:
+            kw = dict(what='반복 안에서 선형 탐색 `%s ()` 를 부른다' % fx['callee'], shape='반복 횟수 × 탐색 길이',
+                      detail='`%s ()`: %s' % (fx['callee'], fx['callee_why']), outer_line=fx['outer_line'],
+                      fix='반복 밖에서 한 번 찾아 위치(인덱스·포인터)를 잡아 두거나, 같은 순서로 놓인 배열이면 위치로 바로 읽는다. 여러 키를 찾으면 한 번 걸어 표로 만든다.')
+            ver = '반복(:%d) 본문의 호출 `%s ()` — %s' % (fx['outer_line'], fx['callee'], fx['callee_why'])
     elif h.checker == 'errid-warning-gap':
         kw = dict(var=fx['var'], cond=fx['cond'][:80])
         ver = '`%s = er_errid ()`(:%d) → `%s` 의 갈래에 er_clear ()(:%d)' % (fx['var'], fx['aline'], fx['cond'][:80], fx['cline'])
@@ -1249,13 +1398,18 @@ def _finding(h: Hit, layer: str, line: int, pre: bool, base_ev: Optional[str]) -
         claim += ' (%s:%d)' % (h.file, h.line)
     if h.checker in ('fp-range-outside', 'discarded-status', 'error-path-continues', 'comment-fallthrough') and not pre and h.level == 'high':
         sev, cat = 'non-blocking', '버그 가능성'
+    elif h.checker == 'loop-linear-lookup':
+        sev, cat = 'question', '성능 검토'
     else:
         sev, cat = 'question', '확인 질문'
     f = {'id': 'LINT-%s-%s-%d' % (h.checker, re.sub(r'\W+', '_', h.fn), h.line), 'layer': layer, 'file': h.file, 'line': line,
-         'claim': claim, 'why': T['why'].format(**kw), 'proposal': T['proposal'].format(**kw), 'category': cat, 'importance': '중간',
+         'claim': claim, 'why': T['why'].format(**kw), 'proposal': T['proposal'].format(**kw), 'category': cat,
+         'importance': '낮음' if h.checker == 'loop-linear-lookup' else '중간',
          'evidence': ['%s:%d' % (h.file, h.line)], 'severity': sev,
          'verification': {'method': 'static', 'result': '%s:%d — %s' % (h.file, h.line, ver)},
          'auto': True, 'checker': h.checker}
+    if h.checker == 'loop-linear-lookup':
+        f['rule_ids'] = ['PRIO-01']
     if pre and base_ev:
         f['baseline'] = {'claim': 'same', 'evidence': [base_ev]}
         f['preexisting'] = True
