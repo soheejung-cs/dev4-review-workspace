@@ -77,7 +77,9 @@ public class ParallelInject {
                     + (x == 0 ? "mod(id, 30000)" : "id") + " as smallint) <> -1"));
 
     static String heavy(int limit) {
-        return "select /*+ USE_HASH */ count(*), sum(a.a) from pt a, pu b where a.g = b.g and b.id < " + limit;
+        // sum over BIGINT: each pu row joins about 6000 pt rows (about 3e6 a row), so past limit ~700 an INT sum overflows (-458) and
+        // the target stops being a plain long query (2026-12-09: a faster join calibrated the limit to 1391)
+        return "select /*+ USE_HASH */ count(*), sum(cast(a.a as bigint)) from pt a, pu b where a.g = b.g and b.id < " + limit;
     }
 
     static final AtomicBoolean stop = new AtomicBoolean();
