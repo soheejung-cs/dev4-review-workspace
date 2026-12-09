@@ -447,6 +447,47 @@ def render_headless(limit=20):
     h.append('</table></section>')
     return '\n'.join(h)
 
+def _board_me():
+    try:
+        return sh('gh', 'api', 'user', '-q', '.login').strip()
+    except Exception:
+        return ''
+
+BOARD_ME = _board_me()
+
+APPROVE_JS = """<script>
+(function () {
+  var KEY = 'agentBoardToken';
+  function tok() { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
+  function setTok(v) { try { if (v) { localStorage.setItem(KEY, v); } else { localStorage.removeItem(KEY); } } catch (e) {} }
+  document.addEventListener('click', function (e) {
+    var b = e.target && e.target.closest ? e.target.closest('button.act') : null;
+    if (!b) { return; }
+    e.preventDefault();
+    var t = tok();
+    if (!t) {
+      t = (prompt('처음 한 번만: 보드 버튼 토큰 (.51 의 ~/.config/agent-board/action_token) — 이 브라우저에 기억합니다') || '').trim();
+      if (!t) { return; }
+      setTok(t);
+    }
+    var pr = +b.getAttribute('data-pr');
+    if (!confirm('PR #' + pr + ' 을 승인합니다: 엔진 PR 과, 바뀐 파일이 있는 TC PR(cubrid-testcases·private-ex 의 tc/pr-' + pr + ')까지 함께 승인합니다.\\n진행할까요?')) { return; }
+    b.disabled = true;
+    fetch('/act', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Board-Token': t },
+                    body: JSON.stringify({ action: 'approve', pr: pr }) })
+      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { return [r.status, j]; }); })
+      .then(function (x) {
+        if (x[0] === 202) { b.textContent = '접수됨'; b.title = '승인이 달리면 보드를 다시 만듭니다(1~3분 뒤 새로고침). 기록: ' + ((x[1] && x[1].log) || ''); return; }
+        b.disabled = false;
+        if (x[0] === 401) { setTok(''); alert('토큰이 맞지 않습니다 — 다시 누르면 새로 묻습니다.'); return; }
+        if (x[0] === 404) { alert('이 서버는 버튼을 받지 않습니다(8827 서버를 actions.json 과 함께 다시 띄워야 합니다).'); return; }
+        alert('요청 실패 ' + x[0] + ': ' + ((x[1] && x[1].error) || ''));
+      })
+      .catch(function (err) { b.disabled = false; alert('요청 실패: ' + err); });
+  });
+})();
+</script>"""
+
 TOOLBAR_JS = """<script>
 (function () {
   var body = document.body;
@@ -525,6 +566,13 @@ def pr_row(r):
     rev += ''.join('<span class="pill req">%s 미착수</span>' % esc(a) for a in r['requested'])
     rev += ''.join('<span class="pill pend">%s 승인 전</span>' % esc(a) for a in r.get('pending_approval', []))
     rev += '<div class="muted" style="font-size:11px">decision: %s</div>' % esc(r['decision'])
+    # 승인 버튼(사용자 요청 2026-12-09 "리뷰 보드에 승인 버튼 … 승인하면 tc tc ex까지 자동 승인되게") — 내가 작성자가 아니고 아직
+    # 승인하지 않은 엔진 PR 에만. 누르면 8827 서버의 POST /act 가 claude-workspace tools/board_action.py approve <PR> 를 돌린다
+    # (엔진 PR + 바뀐 파일이 있는 tc/pr-<N> 두 TC PR 승인). 토큰이 있는 브라우저만 된다.
+    if (r['repo'] == 'CUBRID/cubrid' and BOARD_ME and r['author'] != BOARD_ME and BOARD_ME not in r.get('approvers', [])
+            and not r.get('light')):
+        rev += ('<div><button class="btn act" data-act="approve" data-pr="%d" title="엔진 PR 과 바뀐 파일이 있는 TC PR(testcases·private-ex)을 '
+                '%s 계정으로 승인한다">승인</button></div>' % (r['number'], esc(BOARD_ME)))
     ag = ('<span class="ok">✓ %s</span><div class="muted" style="font-size:11px">%d건 · %s</div>' % (esc(r['agent_last']), r['agent_n'], esc('/'.join(r['agent_kinds'])))) if r['agent_n'] else '<span class="warn">아직</span>'
     tcl = ''.join('<div><a href="%s">%s#%d</a> <span class="muted">미해결 %d/%d%s</span></div>' % (esc(t['url']), esc(t['repo'].split('/')[1].replace('cubrid-testcases','tc')), t['number'], t['unresolved'], t['threads_total'], (' · ' + ','.join(esc(a) + ' 미착수' for a in t['requested'])) if t['requested'] else '') for t in r['linked_tc']) or '<span class="muted">없음</span>'
     docs = ''.join('<a href="%s%s">%s</a>' % (DOCS_HTTP_BASE, quote(d), esc(d)) for d in r['docs']) or '<span class="muted">없음</span>'
@@ -656,6 +704,7 @@ def render(rows, now, orphans=(), outside=()):
         h.append('</table></section>')
     h.append(render_headless())
     h.append(TOOLBAR_JS)
+    h.append(APPROVE_JS)
     h.append('<p class="meta" style="margin-top:26px">생성기 dev4-review-workspace/tools/review_board_gen.py · 갱신 규약 skills/review-board/SKILL.md · 추적 ID 는 tools/roster.json</p></div></body></html>')
     return '\n'.join(h)
 

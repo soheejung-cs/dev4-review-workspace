@@ -45,3 +45,13 @@ python3 ~/dev/docs/dev4-review-workspace/tools/review_board_gen.py [out_dir]   #
 ## 싣지 않는 것 (이력은 git log)
 - 추천 리뷰어 열 — 사용자 지시 2026-10-06 으로 제거. 추천이 필요하면 `review-recommend` 스킬을 PR 단위로 쓴다(보드에는 싣지 않는다).
 - Teams 알림 — 사용자 지시 2026-10-07 로 제거(알림은 다른 담당자의 agents 채널이 맡고, 보드는 10분 갱신만). 되살릴 때는 커밋 `1eef5a3` 의 `tools/review_board_notify.py`.
+
+## 승인 버튼 (2026-12-09)
+사용자 요청 "리뷰 보드에 승인 버튼 좀 만들어 줘 — 승인하면 tc tc ex까지 자동 승인되게".
+- **어디에**: 리뷰어 칸의 「승인」 — gh 로그인 계정이 작성자가 아니고 아직 승인하지 않은 엔진 PR 행에만 그린다.
+- **누르면**: 8827 서버의 `POST /act`(헤더 `X-Board-Token`, agent-todo 보드와 같은 토큰 `~/.config/agent-board/action_token`)가
+  claude-workspace `tools/board_action.py approve <PR>` 를 돌린다 — 엔진 PR 과 `tc/pr-<N>` 의 두 TC PR(cubrid-testcases·private-ex)을 승인한다.
+  내 PR·이미 승인한 PR·바뀐 파일이 없는 TC PR 은 건너뛴다. 끝나면 보드를 다시 만든다(1~2분).
+- **켜는 조건**: `~/dev/utils/review-board/actions.json`(서빙 디렉터리의 부모)이 있을 때만 서버가 `/act` 를 받는다. 서버를 다시 띄워야 읽는다.
+  기록은 `~/dev/utils/review-board/actions/<시각>-approve-<PR>.log`. 시험은 본문에 `"dry": true`.
+- 버튼을 누른 것이 사용자의 승인 결정이다 — 에이전트가 이 끝점을 스스로 부르지 않는다.
