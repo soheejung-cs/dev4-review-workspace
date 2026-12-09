@@ -145,6 +145,7 @@ def details(repo, num):
       reviewThreads(first:100){totalCount nodes{isResolved isOutdated comments(first:1){nodes{author{login} path}}}}
       reviewRequests(first:30){nodes{requestedReviewer{... on User{login} ... on Team{name}}}}
       latestReviews(first:30){nodes{author{login} state submittedAt}}
+      latestOpinionatedReviews(first:30){nodes{author{login} state submittedAt}}
       reviewDecision mergeable
       commits(last:6){nodes{commit{oid status{contexts{context state targetUrl}}}}}
     }}}''' % (owner, name, num)
@@ -172,6 +173,12 @@ def details(repo, num):
         r = n.get('requestedReviewer') or {}
         req.append(r.get('login') or r.get('name') or '?')
     latest = [(n['author']['login'], n['state'], n['submittedAt'][:10]) for n in d['latestReviews']['nodes'] if n.get('author')]
+    # 승인한 뒤에 남긴 코멘트 리뷰는 승인을 지우지 않는다(GitHub 의 판정과 같게): latestReviews 는 그 사람의 가장 최근 리뷰라
+    # 승인 → 코멘트 순이면 COMMENTED 로 나와 '승인 전' 으로 보였다(사용자 2026-12-09 PR#8968 xmilex-git). 판정이 있는
+    # 마지막 리뷰(APPROVED·CHANGES_REQUESTED·DISMISSED)가 있으면 그것을 그 사람의 상태로 쓴다.
+    opinion = {n['author']['login']: (n['state'], n['submittedAt'][:10])
+               for n in (d.get('latestOpinionatedReviews') or {}).get('nodes', []) if n.get('author')}
+    latest = [(a, opinion[a][0], opinion[a][1]) if a in opinion else (a, st, when) for a, st, when in latest]
     # GitHub 은 리뷰를 제출하는 순간 그 사람을 reviewRequests 에서 뺀다. 그래서 requested 만 보면
     # 코멘트 한 번 남기고 승인하지 않은 리뷰어가 보드에서 사라진다. 두 상태를 갈라서 둘 다 남긴다:
     #   requested        = 요청됐고 리뷰 이력 0 (미착수)
