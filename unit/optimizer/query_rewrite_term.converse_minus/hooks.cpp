@@ -2,5 +2,5 @@
 void
 unitseam_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where)
 {
-  qo_converse_sarg_terms (parser, where);
+  qo_converse_sarg_terms (parser, where, false);	/* in_tree (CBRD-28450 #8857 etc.): a CNF term list */
 }

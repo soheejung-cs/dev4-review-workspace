@@ -311,6 +311,27 @@ namespace
   {
     return n != NULL && n->node_type == PT_VALUE && n->info.value.data_value.i == x;
   }
+
+  /* a NUMERIC(prec, scale) data_type node, as the semantic check leaves on a NUMERIC column and on -column */
+  PT_NODE *numeric_dt (PARSER_CONTEXT * parser, int prec, int scale)
+  {
+    PT_NODE *dt = parser_new_node (parser, PT_DATA_TYPE);
+    dt->type_enum = PT_TYPE_NUMERIC;
+    dt->info.data_type.precision = prec;
+    dt->info.data_type.dec_precision = scale;
+    return dt;
+  }
+
+  /* -c of a NUMERIC(20,9) column c: the minus carries the column's type, as pt_eval_expr_type () gives it */
+  PT_NODE *neg_numeric_col (stmt & s, const char *name)
+  {
+    PT_NODE *c = s.col (name);
+    c->type_enum = PT_TYPE_NUMERIC;
+    c->data_type = numeric_dt (s.parser, 20, 9);
+    PT_NODE *m = s.neg (c);
+    m->data_type = numeric_dt (s.parser, 20, 9);
+    return m;
+  }
 }
 
 /* ---------------------------------------------------------------- contracts */
@@ -389,4 +410,72 @@ TEST_CASE ("C4 (- a) <=> 1 and 1 <=> (- a) are left as they are (those cases alr
     CHECK (is_int (t->info.expr.arg1, 1));
     CHECK (is_neg_of (t->info.expr.arg2, "a"));
   }
+}
+
+/*
+ * PR#9123 (CBRD-28800) -- '-attr op const' becomes 'attr op -const' and the minus node of -attr is reused over the
+ * constant. f8911842e (qo_retype_moved_minus ()) gives that minus the constant's type_enum and data_type; base left the
+ * NUMERIC(20,9) data_type of -attr on it, constant folding copied it onto the folded value and the XASL took a NUMERIC
+ * domain for a BIGINT value (eval_assert_resolved_sides () abort on a debug build).
+ *
+ *   C5 [contract] (- c) <> 5, c NUMERIC(20,9): c <> -5, the minus over 5 is INTEGER with no data_type (base: NUMERIC(20,9) left)
+ *   C6 [contract] 5 > (- c): the same for the 'const op -attr' case, written c > -5 or -5 < c
+ *   C7 [contract] (- c) <> 2.5 (NUMERIC(2,1) constant): the minus takes the constant's own data_type, a copy (not shared)
+ */
+TEST_CASE ("C5 (- c) <> 5 on a NUMERIC column: the moved minus has the constant's type and no NUMERIC data_type (base: the data_type of -c stays)", "[contract]")
+{
+  REQUIRE (boot ());
+  stmt s;
+  PT_NODE *t = s.cmp (PT_NE, neg_numeric_col (s, "c"), s.ival (5));
+  unitseam_converse_sarg_terms (s.parser, t);
+
+  CHECK (t->info.expr.op == PT_NE);
+  CHECK (is_col (t->info.expr.arg1, "c"));
+  PT_NODE *m = t->info.expr.arg2;
+  REQUIRE (m != NULL);
+  REQUIRE (m->node_type == PT_EXPR);
+  CHECK (m->info.expr.op == PT_UNARY_MINUS);
+  CHECK (is_int (m->info.expr.arg1, 5));
+  CHECK (m->type_enum == PT_TYPE_INTEGER);
+  CHECK (m->data_type == NULL);
+}
+
+TEST_CASE ("C6 5 > (- c) on a NUMERIC column: the same for 'const op -attr' (base: the data_type of -c stays)", "[contract]")
+{
+  REQUIRE (boot ());
+  stmt s;
+  PT_NODE *t = s.cmp (PT_GT, s.ival (5), neg_numeric_col (s, "c"));
+  unitseam_converse_sarg_terms (s.parser, t);
+
+  /* -5 < c after the minus moves, then c > -5 after 'non-attr op attr' is swapped */
+  PT_NODE *m = (t->info.expr.arg1 != NULL && t->info.expr.arg1->node_type == PT_EXPR) ? t->info.expr.arg1 : t->info.expr.arg2;
+  PT_NODE *c = (m == t->info.expr.arg1) ? t->info.expr.arg2 : t->info.expr.arg1;
+  CHECK (is_col (c, "c"));
+  CHECK ((m == t->info.expr.arg2 ? t->info.expr.op == PT_GT : t->info.expr.op == PT_LT));
+  REQUIRE (m != NULL);
+  CHECK (m->info.expr.op == PT_UNARY_MINUS);
+  CHECK (is_int (m->info.expr.arg1, 5));
+  CHECK (m->type_enum == PT_TYPE_INTEGER);
+  CHECK (m->data_type == NULL);
+}
+
+TEST_CASE ("C7 (- c) <> 2.5 with a NUMERIC(2,1) constant: the moved minus gets a copy of the constant's data_type", "[contract]")
+{
+  REQUIRE (boot ());
+  stmt s;
+  PT_NODE *k = s.ival (0);
+  k->type_enum = PT_TYPE_NUMERIC;
+  k->data_type = numeric_dt (s.parser, 2, 1);
+  PT_NODE *t = s.cmp (PT_NE, neg_numeric_col (s, "c"), k);
+  unitseam_converse_sarg_terms (s.parser, t);
+
+  PT_NODE *m = t->info.expr.arg2;
+  REQUIRE (m != NULL);
+  REQUIRE (m->node_type == PT_EXPR);
+  CHECK (m->info.expr.arg1 == k);
+  CHECK (m->type_enum == PT_TYPE_NUMERIC);
+  REQUIRE (m->data_type != NULL);
+  CHECK (m->data_type != k->data_type);
+  CHECK (m->data_type->info.data_type.precision == 2);
+  CHECK (m->data_type->info.data_type.dec_precision == 1);
 }
