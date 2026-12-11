@@ -8,22 +8,29 @@
  * Meaningful only with optimization: run with --cflags "-O2 -finline -finline-functions" (unitseam compiles with -O0
  * -fno-inline otherwise), then run unit.bin a few times and take the medians.  Each pattern runs REPS timed loops after
  * one warm-up loop; the median of the loops is printed.  The contexts use the server defaults (thread cache 1 MiB,
- * large cache 32 MiB, bypass 16 MiB, no huge pages for large runs -- MEMCTX_BENCH_HUGEPAGE=1 turns them on); lea uses
- * glibc for its segments and for requests of 256 KiB and more, as in the server.  Touch variants fill the allocation (memset), so page faults on fresh or returned memory are counted.  lea
- * and the context run in alternating rounds (one warm-up loop each first).
+ * memctx_bypass_size 1 MiB); a request the context refuses (above 1 MiB) falls back to a lea heap of its own and a
+ * release goes where the pointer came from (memctx_owns_ptr ()), as db_private_alloc/free () do -- so the large
+ * patterns measure the refusal on top of the private heap.  lea uses glibc for its segments and for requests of
+ * 256 KiB and more, as in the server.  Touch variants fill the allocation (memset), so page faults on fresh or
+ * returned memory are counted.  lea and the context run in alternating rounds (one warm-up loop each first).
  *
  *   small_pair      alloc + free, 16..256 B cycling (GENERAL free list vs dlmalloc small bins)
  *   small_batch     64 allocs (16..256 B) then 64 frees
  *   medium_pair     alloc + fill + free, 1..64 KiB cycling (GENERAL large chunks above 8 KiB)
- *   large_2m        alloc + free, 2 MiB repeated; large_2m_touch filled
- *   large_8m        alloc + free, 8 MiB repeated; large_8m_touch filled
- *   large_random    alloc + fill + free, 1..16 MiB random (fixed seed)
+ *   near_1m         alloc + fill + free, 256 KiB .. 1 MiB cycling: the largest requests a context serves
+ *   near_1m_trim16  the same with the end of a query every 16 operations: lea clears its heap as the server does at
+ *                   the end of a request (glibc keeps what it gets back), the context trims (memctx_thread_trim ():
+ *                   the runs that do not fit the 1 MiB kept cache go back to the system and fault in again)
+ *   large_2m        alloc + free, 2 MiB repeated; large_2m_touch filled (refused by the context: the private heap)
+ *   large_8m        alloc + free, 8 MiB repeated; large_8m_touch filled (likewise)
+ *   large_random    alloc + fill + free, 1..16 MiB random (fixed seed; nearly all above the threshold)
  *   mixed           random 80% 16..256 B, 15% 1..64 KiB, 5% 1..4 MiB, a window of 256 live pointers
  *   row_reset       per row 17 allocs (8..64 B and one 200 B string): lea frees each, memctx resets a ROW context
  *   row_free_each   the same rows, memctx frees each into a GENERAL context
  *
  * Real code: memory_context.c (unit under test), lea_heap.c (+ malloc_2_8_3.c).  Faked: memctx_get_thread_state ()
- * (thread_local state), memctx_check_failed ().
+ * (thread_local state), memctx_check_failed ().  MEMCTX_BENCH_SMAPS set: the touch variants print the transparent huge
+ * pages behind their first allocation; MEMCTX_BENCH_THREAD_CACHE_MIB: the kept cache of the thread in MiB.
  */
 #include "catch.hpp"
 
@@ -56,13 +63,18 @@ memctx_check_failed (const char *what, const void *where)
 
 static const int REPS = 7;
 
-/* the server defaults; MEMCTX_BENCH_HUGEPAGE set: memctx_large_hugepage on */
+/* the server defaults; MEMCTX_BENCH_THREAD_CACHE_MIB=<n> sets memctx_thread_cache_size (near_1m_trim16 depends on it) */
+static size_t
+thread_cache_size ()
+{
+  const char *mib = getenv ("MEMCTX_BENCH_THREAD_CACHE_MIB");
+  return (mib != nullptr) ? ((size_t) atoi (mib) << 20) : ((size_t) 1 << 20);
+}
+
 static void
 backend ()
 {
-  static MEMCTX_CONFIG config = { true, (size_t) 16 << 30, (size_t) 1 << 20, (size_t) 32 << 20, (size_t) 16 << 20,
-    getenv ("MEMCTX_BENCH_HUGEPAGE") != nullptr
-  };
+  static const MEMCTX_CONFIG config = { true, (size_t) 16 << 30, thread_cache_size (), (size_t) 1 << 20 };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
 }
@@ -98,6 +110,7 @@ struct alloc_if
   virtual void *alloc (size_t size) = 0;
   virtual void release (void *p) = 0;
   virtual void end_row () {}
+  virtual void end_query () {}
   virtual ~alloc_if () {}
 };
 
@@ -117,14 +130,22 @@ struct lea_alloc : alloc_if
   {
     hl_lea_free (heap, p);
   }
+  void end_query () override
+  {
+    /* the server clears the private heap at the end of every request (css_internal_request_handler ()) */
+    hl_clear_lea_heap (heap);
+  }
 };
 
+/* a context inside a switched window, as db_private_alloc/free () use it: a refused request (above
+ * memctx_bypass_size) takes the private heap, and a release is routed by the pointer's address */
 struct ctx_alloc : alloc_if
 {
   MEMCTX root;
   MEMCTX *ctx;
   bool row;
-  explicit ctx_alloc (MEMCTX_KIND kind) : ctx (nullptr), row (kind == MEMCTX_ROW)
+  UINTPTR heap;
+  explicit ctx_alloc (MEMCTX_KIND kind) : ctx (nullptr), row (kind == MEMCTX_ROW), heap (hl_register_lea_heap ())
   {
     REQUIRE (memctx_init (&root, nullptr, "bench", MEMCTX_GENERAL, nullptr) == NO_ERROR);
     ctx = row ? memctx_create (&root, "bench_row", MEMCTX_ROW, nullptr) : &root;
@@ -134,17 +155,27 @@ struct ctx_alloc : alloc_if
   {
     memctx_delete (&root);
     memctx_thread_trim (&tl_state);
+    hl_unregister_lea_heap (heap);
   }
   void *alloc (size_t size) override
   {
-    return memctx_alloc (ctx, size);
+    void *p = memctx_alloc (ctx, size);
+    return (p != nullptr) ? p : hl_lea_alloc (heap, size);
   }
   void release (void *p) override
   {
-    if (!row)
+    if (memctx_owns_ptr (p))
       {
 	memctx_free (p);
       }
+    else
+      {
+	hl_lea_free (heap, p);
+      }
+  }
+  void end_query () override
+  {
+    memctx_thread_trim (&tl_state);
   }
   void end_row () override
   {
@@ -237,6 +268,38 @@ p_medium_pair (alloc_if & a)
       a.release (p);
     }
   return (now_ns () - t0) / n;
+}
+
+static double
+near_1m (alloc_if & a, int per_query)
+{
+  static const size_t sizes[] = { (size_t) 256 << 10, (size_t) 512 << 10, (size_t) 768 << 10, (size_t) 1 << 20 };
+  const int n = 2000;
+  double t0 = now_ns ();
+  for (int i = 0; i < n; i++)
+    {
+      size_t sz = sizes[i % 4];
+      char *p = (char *) a.alloc (sz);
+      touch (p, sz);
+      a.release (p);
+      if (per_query > 0 && (i + 1) % per_query == 0)
+	{
+	  a.end_query ();
+	}
+    }
+  return (now_ns () - t0) / n;
+}
+
+static double
+p_near_1m (alloc_if & a)
+{
+  return near_1m (a, 0);
+}
+
+static double
+p_near_1m_trim16 (alloc_if & a)
+{
+  return near_1m (a, 16);
 }
 
 /* MEMCTX_BENCH_SMAPS set: the transparent huge pages backing the mapping of p, in kB (where the touch costs differ) */
@@ -402,6 +465,8 @@ TEST_CASE ("B1 small and medium", "[bench]")
   report ("small_pair", p_small_pair);
   report ("small_batch", p_small_batch);
   report ("medium_pair", p_medium_pair);
+  report ("near_1m", p_near_1m);
+  report ("near_1m_trim16", p_near_1m_trim16);
   CHECK (tl_state.live_contexts == 0);
 }
 

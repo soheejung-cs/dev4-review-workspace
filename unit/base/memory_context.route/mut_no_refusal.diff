@@ -1,0 +1,22 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -1253,7 +1253,7 @@
+ static bool
+ memctx_refuses_request (size_t size)
+ {
+-  if (!memctx_bypasses (size))
++  if (true)
+     {
+       return false;
+     }
+--- a/src/base/memory_context.h
++++ b/src/base/memory_context.h
+@@ -337,7 +337,7 @@
+ 	  return (char *) chunk + MEMCTX_CHUNK_HEADER_SIZE;
+ 	}
+     }
+-  if (unlikely (memctx_bypasses (size)))
++  if (false && unlikely (memctx_bypasses (size)))
+     {
+       /* refused without a call, so a request the private heap serves costs it no more than a comparison; a debug
+        * build refuses in memctx_alloc_slow (), which counts it */

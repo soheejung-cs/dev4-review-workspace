@@ -1,0 +1,40 @@
+{
+ "name": "CBRD-28848 1단계 컨텍스트/private 힙 경계(memctx_bypass_size 1MiB) — db_private_alloc/free/realloc(SA) 를 실제 memory_context.c·lea 힙과 함께: 창 안에서 1MiB 이하는 컨텍스트, 초과는 컨텍스트가 거절하고 private 힙(PRIVATE_MALLOC_HEADER)이 받음(debug 계수), free 는 주소로 제자리 반환, realloc 은 1MiB 까지 컨텍스트 안·넘으면 private 힙으로 이사(바이트 보존·원래 런 해제), 창 밖은 전부 private 힙",
+ "file": "src/base/memory_context.c",
+ "mode": "sa",
+ "seams": [
+  "memctx_check_failed",
+  "memctx_debug_log_bypass"
+ ],
+ "appendix": "",
+ "test": "test.cpp",
+ "extra": [
+  "src/base/memory_alloc.c",
+  "src/heaplayers/lea_heap.c"
+ ],
+ "requires": [
+  "memctx_thread_trim",
+  "memctx_initialize_backend",
+  "memctx_refuses_request"
+ ],
+ "watch": [
+  "src/base/memory_context.h",
+  "src/base/memory_alloc.c",
+  "src/base/memory_alloc.h",
+  "src/heaplayers/lea_heap.c"
+ ],
+ "fakes": "db_is_utility_thread(false), db_on_server(1 — SA 의 서버 쪽), memctx_check_failed(횟수), memctx_debug_log_bypass(로그 없음), prm_Def(use_system_malloc=no — debug 빌드의 hl_register_lea_heap 이 읽는다). 그 밖은 실코드: memory_context.c(대상 TU, SA: 프로세스 전역 상태 memctx_Sa_thread 하나), memory_alloc.c(SA 의 db_private_* — PRIVATE_MALLOC_HEADER 포함), lea_heap.c(+malloc_2_8_3.c). 범위 64MiB·스레드 캐시 256KiB·bypass 1MiB(기본값)를 한 번 예약.",
+ "note": "R1~R3 3건, release·debug 빌드 트리 모두 같은 결과. 변이 감도: mut_realloc_no_move.diff(SA db_private_realloc 의 임계 초과 이사 분기를 끔) → R2 FAIL(1MiB 런의 여유 안에서 제자리 확장돼 컨텍스트에 남음, 이어 6MiB realloc 이 거절돼 er_set stub 에서 abort), mut_no_refusal.diff(인라인 memctx_alloc 의 release 거절과 memctx_refuses_request 둘 다 끔 — 한쪽만 끄면 release 는 인라인이, debug 는 slow 경로가 먼저 거절해 감지가 빌드에 따라 갈린다) → R1·R2 FAIL. 서버 모드 db_private_alloc 은 thread_entry 의 memctx 를 보므로 이 suite 로 재지 않는다(같은 분기 구조 — SERVER 경로는 memory_context.api 의 T17 이 컨텍스트 쪽 거절을 본다).",
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "후속 2(사용자 결정 2026-12-11: 1MiB 초과는 기존 힙으로, 큰 런 캐시 삭제) — 임계 거절·폴백·realloc 이사 계약",
+  "design": "claude-workspace/projects/CBRD-28848/설계문서.md",
+  "date": "2026-12-11",
+  "verified": [
+   "caf16bbc0 release 빌드 트리 플래그: R1~R3 3/3 PASS",
+   "caf16bbc0 debug 빌드 트리 플래그: R1~R3 3/3 PASS",
+   "caf16bbc0 + mut_no_refusal.diff(release): R1·R2 FAIL",
+   "807ca9173(memory_alloc.c 는 지금과 같음) + mut_realloc_no_move.diff: R2 FAIL"
+  ]
+ }
+}
