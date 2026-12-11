@@ -1,0 +1,33 @@
+{
+ "name": "CBRD-28848 1단계 결함 D1(TLA+ backend_latefree) — 범위가 소진되면 ROW 런은 병합하지 않는다: GENERAL·ROW 1슬롯 런으로 64MiB 범위를 다 쓰고 모두 반환(캐시 0·trim) 뒤 2슬롯 ROW 값은 옛 ROW 첫 슬롯을 안쪽에 품지 않음(또는 거절), 그 값을 0x01 로 채워도 옛 행 값의 슬롯 헤더는 ROW/0 이고 늦은 해제는 무동작; 2슬롯 GENERAL 청크는 GENERAL 병합으로 받음",
+ "file": "src/base/memory_context.c",
+ "mode": "server",
+ "seams": [
+  "memctx_get_thread_state",
+  "memctx_check_failed",
+  "memctx_debug_log_bypass"
+ ],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [],
+ "requires": [
+  "memctx_coalesce",
+  "memctx_thread_trim",
+  "memctx_initialize_backend"
+ ],
+ "watch": [
+  "src/base/memory_context.h"
+ ],
+ "fakes": "memctx_get_thread_state(thread_local 상태), memctx_check_failed(횟수), memctx_debug_log_bypass(로그 없음). 그 밖은 실코드: memory_context.c(대상 TU) — 범위 64MiB(memctx_reserve_size 최소, 1024 슬롯)·스레드 캐시 0·bypass 1MiB 를 프로세스에 한 번. hooks.cpp 는 남은 새 슬롯 수·범위 슬롯 수만 읽는다.",
+ "note": "C1·C2 는 순서대로 돈다(C2 는 C1 이 돌려준 GENERAL 런을 쓴다). 수정 전(3ca889a4b)에는 C1 FAIL — 2슬롯 ROW 런이 옛 ROW 첫 슬롯을 안쪽에 품고(test.cpp:145), 그 슬롯의 헤더가 채운 바이트(GENERAL)로 읽힘(bad=1, :162; 그 값은 free 하지 않고 건너뛰어 크래시를 피한다). 모델 반례(dev4 tla/base/memctx backend_latefree_self: 한 스레드로도)와 같은 꼴을 실제 코드로 재현.",
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "TLA+ 모델 D1 — ROW 런 병합이 '늦은 해제는 언제나 무동작' 계약을 깸",
+  "design": "dev4 tla/base/memctx/README.md (D1)",
+  "date": "2026-12-12",
+  "verified": [
+   "c6dd9eab9 release·debug 빌드 트리 플래그: C1·C2 2/2 PASS",
+   "3ca889a4b(수정 전) release·debug: C1 FAIL(옛 ROW 첫 슬롯이 새 ROW 런 안쪽, 헤더가 GENERAL 로 읽힘), C2 PASS"
+  ]
+ }
+}

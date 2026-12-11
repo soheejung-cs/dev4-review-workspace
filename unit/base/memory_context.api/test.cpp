@@ -23,7 +23,7 @@
  *       copy (bytes up to the bump pointer) otherwise
  *   T11 [contract] ROW reset rewinds the first block: the next row gets the same address
  *   T12 [contract] embedded (memctx_init) root and a child whose MEMCTX is a chunk of its parent
- *   T13 [contract] the range's free runs: split, coalesce of same-kind neighbors only
+ *   T13 [contract] the range's free runs: split, coalesce of GENERAL neighbours only (ROW runs never merge)
  *   T14 [contract] memctx_thread_final () gives every cached run back
  *   T15 [contract] two threads with their own contexts and caches, the range shared: no interference, totals back
  *   T16 [contract] runs up to memctx_bypass_size (1 MiB) take their exact length -- a 1 MiB request 17 slots -- and
@@ -492,42 +492,50 @@ TEST_CASE ("T12 embedded root, child header from its parent", "[contract]")
   clean_thread ();
 }
 
-TEST_CASE ("T13 free runs split and coalesce within a kind", "[contract]")
+TEST_CASE ("T13 free runs split and coalesce: GENERAL runs only", "[contract]")
 {
   backend ();
   /* three neighbours fresh from the range (one thread here: nobody else takes slots in between) */
-  MEMCTX_BLOCK *a = memctx_hook_global_get (MEMCTX_ROW, 1);
-  MEMCTX_BLOCK *b = memctx_hook_global_get (MEMCTX_ROW, 1);
-  MEMCTX_BLOCK *c = memctx_hook_global_get (MEMCTX_GENERAL, 1);
-  REQUIRE ((a && b && c));
-  if ((char *) b != (char *) a + MEMCTX_SLOT_SIZE || (char *) c != (char *) b + MEMCTX_SLOT_SIZE)
+  MEMCTX_BLOCK *a = memctx_hook_global_get (MEMCTX_GENERAL, 1);
+  MEMCTX_BLOCK *b = memctx_hook_global_get (MEMCTX_GENERAL, 1);
+  MEMCTX_BLOCK *c = memctx_hook_global_get (MEMCTX_ROW, 1);
+  MEMCTX_BLOCK *d = memctx_hook_global_get (MEMCTX_ROW, 1);
+  REQUIRE ((a && b && c && d));
+  if ((char *) b != (char *) a + MEMCTX_SLOT_SIZE || (char *) c != (char *) b + MEMCTX_SLOT_SIZE
+      || (char *) d != (char *) c + MEMCTX_SLOT_SIZE)
     {
       WARN ("the range gave no fresh neighbours (free runs of earlier cases): split/coalesce checks skipped");
-      memctx_hook_global_put (a, MEMCTX_ROW, 1);
-      memctx_hook_global_put (b, MEMCTX_ROW, 1);
-      memctx_hook_global_put (c, MEMCTX_GENERAL, 1);
+      memctx_hook_global_put (a, MEMCTX_GENERAL, 1);
+      memctx_hook_global_put (b, MEMCTX_GENERAL, 1);
+      memctx_hook_global_put (c, MEMCTX_ROW, 1);
+      memctx_hook_global_put (d, MEMCTX_ROW, 1);
       return;
     }
+  const int gen2_before = memctx_hook_free_runs (MEMCTX_GENERAL, 2);
   const int row2_before = memctx_hook_free_runs (MEMCTX_ROW, 2);
-  memctx_hook_global_put (a, MEMCTX_ROW, 1);
-  memctx_hook_global_put (b, MEMCTX_ROW, 1);
-  memctx_hook_global_put (c, MEMCTX_GENERAL, 1);
-  CHECK (memctx_hook_coalesce (MEMCTX_ROW));
-  CHECK (memctx_hook_free_runs (MEMCTX_ROW, 2) == row2_before + 1);
-  /* the GENERAL neighbour stays apart: a ROW run of 3 never forms */
-  CHECK (memctx_hook_free_runs (MEMCTX_ROW, 3) == 0);
-  MEMCTX_BLOCK *ab = memctx_hook_global_get (MEMCTX_ROW, 2);
+  memctx_hook_global_put (a, MEMCTX_GENERAL, 1);
+  memctx_hook_global_put (b, MEMCTX_GENERAL, 1);
+  memctx_hook_global_put (c, MEMCTX_ROW, 1);
+  memctx_hook_global_put (d, MEMCTX_ROW, 1);
+  /* GENERAL neighbours merge; the ROW neighbour stays apart */
+  CHECK (memctx_hook_coalesce (MEMCTX_GENERAL));
+  CHECK (memctx_hook_free_runs (MEMCTX_GENERAL, 2) == gen2_before + 1);
+  CHECK (memctx_hook_free_runs (MEMCTX_GENERAL, 3) == 0);
+  /* ROW runs never merge: a slot that started a ROW run must stay a first slot (a late free reads its header) */
+  CHECK_FALSE (memctx_hook_coalesce (MEMCTX_ROW));
+  CHECK (memctx_hook_free_runs (MEMCTX_ROW, 2) == row2_before);
+  MEMCTX_BLOCK *ab = memctx_hook_global_get (MEMCTX_GENERAL, 2);
   CHECK (ab == a);
   /* split: one slot of the two-slot run, the rest back as a one-slot run */
-  memctx_hook_global_put (ab, MEMCTX_ROW, 2);
-  (void) memctx_hook_coalesce (MEMCTX_ROW);
-  MEMCTX_BLOCK *one = memctx_hook_global_get (MEMCTX_ROW, 1);
-  MEMCTX_BLOCK *two = memctx_hook_global_get (MEMCTX_ROW, 1);
+  memctx_hook_global_put (ab, MEMCTX_GENERAL, 2);
+  (void) memctx_hook_coalesce (MEMCTX_GENERAL);
+  MEMCTX_BLOCK *one = memctx_hook_global_get (MEMCTX_GENERAL, 1);
+  MEMCTX_BLOCK *two = memctx_hook_global_get (MEMCTX_GENERAL, 1);
   CHECK ((one == a || one == b));
   CHECK ((two == a || two == b));
   CHECK (one != two);
-  memctx_hook_global_put (one, MEMCTX_ROW, 1);
-  memctx_hook_global_put (two, MEMCTX_ROW, 1);
+  memctx_hook_global_put (one, MEMCTX_GENERAL, 1);
+  memctx_hook_global_put (two, MEMCTX_GENERAL, 1);
 }
 
 TEST_CASE ("T14 thread final gives the cache back", "[contract]")
