@@ -1,0 +1,35 @@
+{
+ "name": "CBRD-28848 1단계 결함(적대적 차분 replace_rowctx_blowup) — 행 창 안 realloc: 제 런을 가진 행 값은 런 안이면 제자리(늘리기·줄이기), 넘으면 옮기고 옛 런을 즉시 반환(늦은 해제는 여전히 무동작), 256B 씩 800,000B 까지 키워도 컨텍스트는 최종 크기의 2배 이하·64MiB 범위에서 OOM 없음, 1MiB 를 넘으면 private 힙으로 한 번 이사, 범위가 다 차서 컨텍스트가 못 주면 OOM 대신 private 힙으로 이사(바이트 보존·옛 런 반환)",
+ "file": "src/base/memory_context.c",
+ "mode": "sa",
+ "seams": [
+  "memctx_check_failed",
+  "memctx_debug_log_bypass"
+ ],
+ "appendix": "",
+ "test": "test.cpp",
+ "extra": [
+  "src/base/memory_alloc.c"
+ ],
+ "requires": [
+  "memctx_free_moved",
+  "memctx_thread_trim"
+ ],
+ "watch": [
+  "src/base/memory_context.h",
+  "src/base/memory_alloc.c",
+  "src/query/string_opfunc.c"
+ ],
+ "fakes": "lea 힙(hl_lea_alloc/realloc/free 를 malloc 위에 — 살아 있는 블록 수), db_is_utility_thread(false), db_on_server(1), er_set(extern \"C\", 오류 번호 기록), memctx_check_failed(횟수), memctx_debug_log_bypass(로그 없음). 그 밖은 실코드: memory_context.c(대상 TU), memory_alloc.c(SA db_private_*). 범위 64MiB(MEMCTX_TEST_RESERVE_MIB 로 바꿈 — 옛 코드 측정용)·캐시 1MiB·bypass 1MiB.",
+ "note": "Q1 은 qstr_replace () 의 할당 꼴(2*int*32 로 시작, 32 매치마다 +256B db_private_realloc, 끝에 결과 문자열)을 그대로 따른다 — 서버 없이 재현. 수정 전(c6dd9eab9) 개별 실행: Q1 FAIL(64MiB 범위가 차서 realloc NULL, 컨텍스트 64MiB), Q2 FAIL(같은 이유로 성장 실패), Q3 FAIL(제자리 없음·옛 런 안 놓음), Q4 FAIL(REQUIRE v2 != NULL — OOM). 순서대로 돌리면 Q1 이 범위를 채워 뒤 케이스가 연쇄 실패한다. RSS 측정: `MEMCTX_TEST_RESERVE_MIB=16384 /usr/bin/time -f %M unit.bin 'Q1*'` — ROWGROW 줄에 컨텍스트 최대 바이트·범위 Rss. Catch 이름에 쉼표가 있는 Q3 은 'Q3*' 로 거른다.",
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "적대적 차분(claude-workspace projects/CBRD-28848/repro/difftest-20261212, narrow/replace_rowctx_blowup.sql) — 행 컨텍스트 realloc 이 O(n²) 메모리, 64M 범위에서 OOM",
+  "date": "2026-12-12",
+  "verified": [
+   "84943134d release·debug: Q1~Q4 4/4 PASS",
+   "c6dd9eab9(수정 전) 개별: Q1·Q2·Q3·Q4 FAIL",
+   "RSS(범위 16GiB 로, 프로세스 maxrss): 200000자 꼴(배열 800,000B) 수정 전 1,223,168 kB(컨텍스트 1.34 GB) → 후 9,728 kB(컨텍스트 최대 917,504 B, pending 4.1 MB); 400000자 꼴(1,600,000B) 수정 전 2,103,296 kB → 후 15,360 kB"
+  ]
+ }
+}

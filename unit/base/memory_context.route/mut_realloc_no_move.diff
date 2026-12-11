@@ -1,11 +1,10 @@
 --- a/src/base/memory_alloc.c
 +++ b/src/base/memory_alloc.c
-@@ -678,7 +678,7 @@
-   if (memctx_owns_ptr (ptr))
+@@ -593,7 +593,6 @@
+   if (new_ptr != NULL)
      {
-       /* before its PRIVATE_MALLOC_HEADER is looked at: a context's memory has none */
--      if (memctx_bypasses (size))
-+      if (false && memctx_bypasses (size))
- 	{
- 	  new_ptr = db_private_alloc (thrd, size);
- 	  if (new_ptr != NULL)
+       memcpy (new_ptr, ptr, MIN (memctx_usable_size (ptr), size));
+-      memctx_free_moved (ptr);
+     }
+   return new_ptr;
+ }
