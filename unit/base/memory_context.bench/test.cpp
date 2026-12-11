@@ -18,6 +18,8 @@
  *   small_batch     64 allocs (16..256 B) then 64 frees
  *   medium_pair     alloc + fill + free, 1..64 KiB cycling (GENERAL large chunks above 8 KiB)
  *   near_1m         alloc + fill + free, 256 KiB .. 1 MiB cycling: the largest requests a context serves
+ *   near_1m_live4   the same sizes with 4 values alive at a time (a free does not hand its memory to the next request)
+ *   medium_live4    medium_pair's sizes with 4 values alive at a time
  *   near_1m_trim16  the same with the end of a query every 16 operations: lea clears its heap as the server does at
  *                   the end of a request (glibc keeps what it gets back), the context trims (memctx_thread_trim ():
  *                   the runs that do not fit the 1 MiB kept cache go back to the system and fault in again)
@@ -76,7 +78,17 @@ backend ()
 {
   static const MEMCTX_CONFIG config = { true, (size_t) 16 << 30, thread_cache_size (), (size_t) 1 << 20 };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
+  static bool printed = false;
   REQUIRE (once);
+  if (!printed)
+    {
+      /* the measurement contract is the distribution's environment: cubrid.sh exports MALLOC_TRIM_THRESHOLD_=0, which
+       * also keeps glibc's mmap threshold at 128 KiB (lea's requests of 256 KiB and more go to glibc) */
+      const char *trim = getenv ("MALLOC_TRIM_THRESHOLD_");
+      printf ("BENCH_ENV MALLOC_TRIM_THRESHOLD_=%s memctx_thread_cache_size=%zu\n", (trim != nullptr) ? trim : "(unset)",
+	      config.thread_cache_size);
+      printed = true;
+    }
 }
 
 static double
@@ -302,6 +314,48 @@ p_near_1m_trim16 (alloc_if & a)
   return near_1m (a, 16);
 }
 
+/* sizes cycled with `live` values alive at a time: the value made `live` requests ago is released before the next */
+static double
+cycle_live (alloc_if & a, const size_t * sizes, int nsizes, int live, int n)
+{
+  void *ring[8] = { };
+  double t0 = now_ns ();
+  for (int i = 0; i < n; i++)
+    {
+      size_t sz = sizes[i % nsizes];
+      int k = i % live;
+      if (ring[k] != nullptr)
+	{
+	  a.release (ring[k]);
+	}
+      char *p = (char *) a.alloc (sz);
+      touch (p, sz);
+      ring[k] = p;
+    }
+  for (int k = 0; k < live; k++)
+    {
+      if (ring[k] != nullptr)
+	{
+	  a.release (ring[k]);
+	}
+    }
+  return (now_ns () - t0) / n;
+}
+
+static double
+p_near_1m_live4 (alloc_if & a)
+{
+  static const size_t sizes[] = { (size_t) 256 << 10, (size_t) 512 << 10, (size_t) 768 << 10, (size_t) 1 << 20 };
+  return cycle_live (a, sizes, 4, 4, 2000);
+}
+
+static double
+p_medium_live4 (alloc_if & a)
+{
+  static const size_t sizes[] = { 1024, 2048, 4096, 8192, 16384, 32768, 65536 };
+  return cycle_live (a, sizes, 7, 4, 70000);
+}
+
 /* MEMCTX_BENCH_SMAPS set: the transparent huge pages backing the mapping of p, in kB (where the touch costs differ) */
 static long
 thp_kb (const void *p)
@@ -465,7 +519,9 @@ TEST_CASE ("B1 small and medium", "[bench]")
   report ("small_pair", p_small_pair);
   report ("small_batch", p_small_batch);
   report ("medium_pair", p_medium_pair);
+  report ("medium_live4", p_medium_live4);
   report ("near_1m", p_near_1m);
+  report ("near_1m_live4", p_near_1m_live4);
   report ("near_1m_trim16", p_near_1m_trim16);
   CHECK (tl_state.live_contexts == 0);
 }
