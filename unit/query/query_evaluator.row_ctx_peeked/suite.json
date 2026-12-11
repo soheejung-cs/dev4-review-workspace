@@ -1,0 +1,34 @@
+{
+ "name": "CBRD-28848 1단계 버그 수정 — 데이터 필터 행 컨텍스트 적격 판정의 '행이 만들지 않는 값': 바깥 행 컬럼·서브쿼리 결과(TYPE_CONSTANT)는 평평한 도메인만(시퀀스면 SOME·SUBSET 어느 쪽이든 거절, 도메인 없음 거절, NULL 도메인은 적격 — 언팩 가드가 받음), 계획 상수(IN 목록)·호스트 변수 컬렉션은 적격, AND/OR/NOT 사슬에 거절 항 하나면 전체 거절",
+ "file": "src/query/query_evaluator.c",
+ "mode": "server",
+ "seams": [],
+ "appendix": "",
+ "test": "test.cpp",
+ "extra": [
+  "src/compat/db_macro.c",
+  "src/object/object_primitive.c",
+  "src/object/object_domain.c"
+ ],
+ "requires": [
+  "eval_pred_row_ctx_eligible",
+  "eval_row_ctx_flat_domain"
+ ],
+ "watch": [
+  "src/query/query_evaluator.c",
+  "src/query/regu_var.hpp",
+  "src/xasl/xasl_predicate.hpp"
+ ],
+ "fakes": "prm_Def(0 으로 채운 배열 — 판정은 읽지 않는다). 술어·regu 는 손으로 만든다(판정이 읽는 것은 트리 모양과 regu 종류·도메인). 그 밖은 실코드: query_evaluator.c(대상 TU), object_domain.c·object_primitive.c·db_macro.c(도메인·값).",
+ "note": "W1~W6. 수정 전(caf16bbc0)에는 W2·W4·W5·W6 FAIL(TYPE_CONSTANT 를 타입 없이 적격으로 봄) — W2 가 코어의 모양 그대로(elem TYPE_OID, elemset TYPE_CONSTANT 도메인 SEQUENCE: gdb 로 확인). W3·W4 의 호스트 변수/계획 상수 컬렉션 적격은 or_unpack_value(copy=true)가 다 푼다는 근거(object_representation.c or_unpack_value → or_get_value(..., true) → mr_data_readval_set copy 경로 or_get_set, 원소도 copy=true)에 기댄다.",
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "CTP sql debug 크래시(bug_bts_7769) — 적격 판정이 TYPE_CONSTANT 컬렉션을 통과시킴",
+  "design": "claude-workspace/projects/CBRD-28848/1단계-행값-소비자-감사.md §2·§5",
+  "date": "2026-12-11",
+  "verified": [
+   "3ca889a4b release·debug 빌드 트리 플래그: W1~W6 6/6 PASS",
+   "caf16bbc0(수정 전) release: W1·W3 PASS, W2·W4·W5·W6 FAIL"
+  ]
+ }
+}
