@@ -1,0 +1,11 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -1179,8 +1179,6 @@
+       memctx_delete (ctx->first_child);
+     }
+   memctx_run_callbacks (ctx);
+-  /* after the callbacks, which may still read them */
+-  memctx_free_large_all (ctx);
+ 
+ #if !defined (NDEBUG)
+   if (ctx->keeper != NULL)

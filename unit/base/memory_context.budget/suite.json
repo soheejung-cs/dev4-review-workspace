@@ -1,0 +1,41 @@
+{
+ "name": "CBRD-28848 2단계 작업 메모리 — 그랜트 식(S ≤ L/2 이면 상한 그대로, L/2~L 선형 1/16 까지, L 이상 하한, 질의 예산 잔여, 하한·상한 경계, 무작위 20만 건 단조성), 그랜트·예약·예산(쥔 것 없으면 무동작, 재시작은 옛 것 먼저, 예산 합·shrink·중첩 잔여, 1MiB 배치·trim, 모든 출구에서 한 번만 해제, 낡은 예산 포인터 불일치, 압박 때 다음 그랜트 축소, 다른 스레드의 해제도 합 보존 I1), 큰 청크(16B 정렬·범위 밖·컨텍스트/스레드/서버 집계, calloc 0, 주인 없는 청크, reset 은 콜백 뒤 해제·느린 reset, delete 해제, debug 이중 해제·청크 아님·다른 스레드)",
+ "file": "src/base/memory_context.c",
+ "mode": "server",
+ "seams": [
+  "memctx_get_thread_state",
+  "memctx_check_failed",
+  "memctx_debug_log_bypass",
+  "memctx_server_work_mem_limit"
+ ],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [],
+ "requires": [
+  "memctx_grant_acquire",
+  "memctx_alloc_large",
+  "memctx_budget_begin"
+ ],
+ "watch": [
+  "src/base/memory_context.h",
+  "src/query/query_executor.c",
+  "src/query/query_hash_join.c",
+  "src/query/scan_manager.c",
+  "src/base/memory_hash.c",
+  "src/query/memoize.cpp",
+  "src/query/subquery_cache.c"
+ ],
+ "fakes": "memctx_get_thread_state(thread_local MEMCTX_THREAD), memctx_check_failed(횟수·마지막 사유), memctx_debug_log_bypass(로그 없음), memctx_server_work_mem_limit(케이스가 정한 L — 실코드는 파라미터나 기계에서 계산). 그 밖은 실코드: memory_context.c(대상 TU). 범위 256MiB·스레드 캐시 256KiB·bypass 1MiB(memory_context.api 와 같음). prm_get_*·db_Io_page_size 는 seam 한 함수 안에서만 쓰여 자동 stub.",
+ "note": "L4 는 NDEBUG 가 없을 때만(debug 빌드 트리 플래그) 등록된다. B2 의 끝(살아 있는 그랜트 보고)도 debug 만. B7 은 다른 스레드에서의 해제가 서버 합(I1)은 지키지만 그랜트를 받은 스레드의 예산·정확한 합은 못 고친다는 것을 보인다 — 그래서 xasl_merge_stats 가 리더 저장소를 워커에서 지우지 않게 바꿨다(2be5fa08f). 변이(release 플래그, 2be5fa08f): mut_reset_keeps_large(reset 이 큰 청크를 안 놓음) → L3 FAIL, mut_flush_keeps_reserved(flush 가 예약 델타를 안 비움) → B3·B7 FAIL, mut_grant_over_ceiling(하한·상한 자르기 삭제) → G1·G4·G6 FAIL, mut_release_not_once(release 가 그랜트를 비우지 않음) → B1·B3·B4 FAIL.",
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "2단계 구현 단위 계약(plan ~/dev/utils/harness-out/impl/CBRD-28848-p2/plan.json)",
+  "date": "2026-12-12",
+  "verified": [
+   "c277b9236(최종 HEAD) release 16/16·debug 17/17 PASS",
+   "2be5fa08f release(build_x86_64_release 플래그) 16/16 PASS, debug(build_x86_64_debug) 17/17 PASS(L4 포함)",
+   "변이 4종 모두 감지(위 note)",
+   "1단계 suite 회귀 없음: memory_context.api 19/19·row_coalesce 2/2·row_realloc 4/4·route 3/3 (2be5fa08f release)"
+  ]
+ }
+}

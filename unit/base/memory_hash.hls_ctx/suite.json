@@ -1,0 +1,36 @@
+{
+ "name": "CBRD-28848 2단계 해시 리스트 스캔 표의 행 컨텍스트 — 실행 컨텍스트 밑 ROW 컨텍스트, 슬롯 배열은 0 으로 채운 큰 청크(범위 밖), 항목은 범위 안 포인터 올리기(16B 정렬), bypass 초과 항목은 큰 청크, put/get 체인, destroy 는 delete 한 번 / 실행이 끝난 뒤의 늦은 destroy 는 지워진 컨텍스트를 건드리지 않음(같은 자리 새 실행 컨텍스트 serial 비교)",
+ "file": "src/base/memory_context.c",
+ "mode": "server",
+ "seams": [
+  "memctx_get_thread_state",
+  "memctx_check_failed",
+  "memctx_debug_log_bypass"
+ ],
+ "appendix": "",
+ "test": "test.cpp",
+ "extra": [
+  "src/base/memory_hash.c"
+ ],
+ "requires": [
+  "memctx_alloc_large"
+ ],
+ "watch": [
+  "src/base/memory_hash.c",
+  "src/base/memory_hash.h",
+  "src/query/scan_manager.c",
+  "src/query/query_hash_scan.c"
+ ],
+ "fakes": "memctx_get_thread_state(thread_local), memctx_check_failed(횟수), memctx_debug_log_bypass(로그 없음). 실코드: memory_context.c(대상 TU), memory_hash.c(extra). ostk·er_set 등은 자동 stub(이 suite 에서는 닿지 않음 — parent NULL 의 ostk 경로는 develop 코드라 다루지 않는다). 범위 256MiB·캐시 256KiB·bypass 1MiB.",
+ "note": "변이 mut_destroy_no_stale_check(mht_destroy_hls 가 실행 주소+serial 비교 없이 delete) → debug 에서 H2 FAIL(지워진 컨텍스트 사용 감지 1건). release 에서는 같은 변이가 해제된 MEMCTX 를 쓰므로 감지가 아니라 오염이다 — debug 로 돌린다.",
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "2단계 구현 단위 계약(4fbea3bd3)",
+  "date": "2026-12-12",
+  "verified": [
+   "c277b9236(최종 HEAD) release·debug H1·H2 2/2 PASS",
+   "2be5fa08f release·debug H1·H2 2/2 PASS",
+   "mut_destroy_no_stale_check(debug): H2 FAIL"
+  ]
+ }
+}

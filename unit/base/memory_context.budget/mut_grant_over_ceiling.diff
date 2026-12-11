@@ -1,0 +1,24 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -1972,10 +1972,6 @@
+ {
+   uint64_t grant = ceiling;
+ 
+-  if (floor > ceiling)
+-    {
+-      floor = ceiling;
+-    }
+   if (server_limit > 0 && server_work_mem > server_limit / 2)
+     {
+       double f;
+@@ -2003,10 +1999,6 @@
+   if (grant < floor)
+     {
+       grant = floor;
+-    }
+-  if (grant > ceiling)
+-    {
+-      grant = ceiling;
+     }
+   return grant;
+ }

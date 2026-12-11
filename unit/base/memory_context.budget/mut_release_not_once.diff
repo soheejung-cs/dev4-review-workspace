@@ -1,0 +1,10 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -2137,7 +2137,6 @@
+     {
+       budget->granted -= MIN (budget->granted, grant->bytes);
+     }
+-  memset (grant, 0, sizeof (*grant));
+ }
+ 
+ /*

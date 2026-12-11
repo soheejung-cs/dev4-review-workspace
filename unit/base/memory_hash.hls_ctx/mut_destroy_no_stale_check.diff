@@ -1,0 +1,15 @@
+--- a/src/base/memory_hash.c
++++ b/src/base/memory_hash.c
+@@ -1299,10 +1299,8 @@
+ 
+       /* the entries, the slots and the context at once -- unless the execution the table was made in is not the one
+        * running (the pointer is compared, never followed): its execution context's delete takes them, or took them */
+-      if (ts->query != NULL && ts->query == ht->memctx_query && ts->query->serial == ht->memctx_serial)
+-	{
+-	  memctx_delete (ht->memctx);
+-	}
++      (void) ts;
++      memctx_delete (ht->memctx);
+ #endif /* SERVER_MODE || SA_MODE */
+       ht->memctx = NULL;
+       ht->table = NULL;

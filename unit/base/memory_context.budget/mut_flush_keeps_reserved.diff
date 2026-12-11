@@ -1,0 +1,14 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -668,11 +668,6 @@
+       ATOMIC_INC_64 (&memctx_Server_cached.value, (INT64) ts->delta_cached);
+       ts->delta_cached = 0;
+     }
+-  if (ts->delta_reserved != 0)
+-    {
+-      ATOMIC_INC_64 (&memctx_Server_reserved.value, (INT64) ts->delta_reserved);
+-      ts->delta_reserved = 0;
+-    }
+ }
+ 
+ /*
