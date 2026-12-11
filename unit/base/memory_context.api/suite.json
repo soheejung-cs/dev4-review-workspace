@@ -33,6 +33,7 @@
   "verified": [
    "8d505161a release 빌드 트리 플래그: T1~T15 15/15 PASS",
    "8d505161a debug 빌드 트리 플래그(--build-tree ~/dev/build/build_x86_64_debug): T1~T15 + D1 16/16 PASS",
+   "59f29ae3b(스레드별 serial): release 15/15, debug 16/16 PASS",
    "8d505161a + mut_no_dontneed.diff: T6·T9 FAIL",
    "8d505161a + mut_cache_ignores_kind.diff: T6·T9 FAIL (T9: ROW 컨텍스트가 캐시된 GENERAL 블록을 받고 그 종류를 ROW 로 바꿈)",
    "8d505161a + mut_reset_keeps_children.diff: T1 FAIL 3건 후 시간 초과"
