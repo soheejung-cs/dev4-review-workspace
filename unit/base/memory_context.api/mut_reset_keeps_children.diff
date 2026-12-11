@@ -1,0 +1,13 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -912,10 +912,6 @@
+     }
+ #endif /* !NDEBUG */
+ 
+-  while (ctx->first_child != NULL)
+-    {
+-      memctx_delete (ctx->first_child);
+-    }
+   memctx_run_callbacks (ctx);
+ 
+ #if !defined (NDEBUG)

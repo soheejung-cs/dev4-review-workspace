@@ -1,0 +1,41 @@
+{
+ "name": "CBRD-28848 1단계 메모리 컨텍스트 API 계약 — 트리 reset/delete·콜백 순서(자식 먼저, 최신 먼저), GENERAL(16B~8KiB 클래스·8B 헤더·자유 목록 LIFO)/ROW(bump, 첫 블록 rewind) 할당, 크기 등급 경계, 큰 청크 전용 블록·해제 즉시 반환, 블록 머리로 주인·종류 찾기, 스레드 블록 캐시 상한·초과분 MADV_DONTNEED(헤더 0), 주소 범위 판정, 블록 단위 집계(컨텍스트·스레드·서버), ROW 늦은 해제 무동작·런 종류 불변, realloc, 범위 자유 런 분할·같은 종류 병합, thread_final, 두 스레드 독립, debug 검사(이중 해제·청크 아님·다른 스레드·현재 컨텍스트 삭제·0x7f 덮기)",
+ "file": "src/base/memory_context.c",
+ "mode": "server",
+ "seams": [
+  "memctx_get_thread_state",
+  "memctx_check_failed"
+ ],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [],
+ "requires": [
+  "memctx_initialize_backend",
+  "memctx_create",
+  "memctx_reset_slow"
+ ],
+ "watch": [
+  "src/base/memory_context.h",
+  "src/base/memory_alloc.c",
+  "src/query/query_evaluator.c",
+  "src/query/scan_manager.c",
+  "src/query/expr_batch.c",
+  "src/query/expr_compile.c",
+  "src/query/query_executor.c"
+ ],
+ "fakes": "memctx_get_thread_state(스레드 엔트리 대신 thread_local MEMCTX_THREAD — 엔진은 SERVER 에서 thread_p->memctx, SA 에서 전역 하나), memctx_check_failed(assert 대신 횟수·마지막 사유 기록). 그 밖은 실코드: memory_context.c(대상 TU) — mmap/mprotect/madvise 도 실제로 부른다(범위 256MiB, 스레드 캐시 256KiB = 4슬롯을 프로세스에서 한 번 예약). mmon 은 prelude 의 mmon_disabled=true 로 꺼짐.",
+ "note": "debug 검사 케이스 D1 은 NDEBUG 가 없을 때만 등록된다 — 기본 실행(release 빌드 트리 플래그)은 T1~T15, `--build-tree ~/dev/build/build_x86_64_debug` 로 돌리면 D1 까지 16건. 범위는 프로세스에 한 번만 예약되므로(memctx_initialize_backend 는 첫 호출이 정한다) 꺼진 상태(memctx_enable=no·예약 실패)는 이 suite 로 재지 않는다. T13 은 범위 앞쪽의 새 슬롯이 이웃이어야 하는데, 앞 케이스들이 남긴 자유 런 때문에 아니면 WARN 하고 건너뛴다(현재 순서에서는 이웃이 나온다). 변이 감도: mut_no_dontneed.diff(반환 런의 MADV_DONTNEED 삭제) → T6·T9 FAIL, mut_cache_ignores_kind.diff(캐시를 종류 구분 없이 꺼냄) → T6·T9 FAIL, mut_reset_keeps_children.diff(reset 이 자식을 지우지 않음) → T1 FAIL 3건 뒤 깨진 트리의 delete 가 멈춰 suite 실행이 시간 초과(300s) — 감지는 되지만 깔끔한 FAIL 이 아니다.",
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "구현 계약 suite(1단계 구현과 함께, 사용자 승인 plan 의 tests[0] 단위 항목) — 결함 없음",
+  "design": "claude-workspace/projects/CBRD-28848/설계문서.md, plan-1단계.json",
+  "date": "2026-12-11",
+  "verified": [
+   "8d505161a release 빌드 트리 플래그: T1~T15 15/15 PASS",
+   "8d505161a debug 빌드 트리 플래그(--build-tree ~/dev/build/build_x86_64_debug): T1~T15 + D1 16/16 PASS",
+   "8d505161a + mut_no_dontneed.diff: T6·T9 FAIL",
+   "8d505161a + mut_cache_ignores_kind.diff: T6·T9 FAIL (T9: ROW 컨텍스트가 캐시된 GENERAL 블록을 받고 그 종류를 ROW 로 바꿈)",
+   "8d505161a + mut_reset_keeps_children.diff: T1 FAIL 3건 후 시간 초과"
+  ]
+ }
+}

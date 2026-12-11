@@ -1,0 +1,11 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -555,7 +555,7 @@
+ 
+   assert (blk->kind == MEMCTX_GENERAL || blk->kind == MEMCTX_ROW);
+ #if !defined (WINDOWS)
+-  (void) madvise ((void *) blk, MEMCTX_SLOT_BYTES (nslots), MADV_DONTNEED);
++  /* mutation: pages kept */
+ #endif /* !WINDOWS */
+   pthread_mutex_lock (&memctx_Backend_lock);
+   memctx_run_push_any (k, (uint32_t) (((char *) blk - memctx_Backend.base) >> MEMCTX_SLOT_SHIFT), nslots);

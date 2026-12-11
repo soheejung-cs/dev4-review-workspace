@@ -1,0 +1,11 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -577,7 +577,7 @@
+ 
+   if (nslots <= MEMCTX_CACHE_MAX_RUN)
+     {
+-      MEMCTX_BLOCK **head = &ts->cache[kind - 1][nslots - 1];
++      MEMCTX_BLOCK **head = &ts->cache[0][nslots - 1];
+ 
+       if (*head != NULL)
+ 	{
