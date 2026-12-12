@@ -1,0 +1,38 @@
+{
+ "name": "CBRD-28848 2단계 결함(CTP sql debug cubridsus-1502, 코어 query_executor.c:28435) — 병렬 aptr job 의 memoize 그랜트: 워커가 블록을 돌며 만든 저장소의 그랜트·예약은 워커의 것인데 qexec_clear_xasl_for_parallel_aptr 가 저장소를 메인에 남겨 메인의 clear_memoize_storage 가 놓았다(메인 −816, 워커 +816). 수정 후: 워커의 aptr clear 가 그랜트를 놓고(release_memoize_grant) 저장소는 trace 용으로 남김 — 두 스레드 합 0, 카운터 제자리, debug 검사 0",
+ "file": "src/base/memory_context.c",
+ "mode": "server",
+ "seams": [
+  "memctx_get_thread_state",
+  "memctx_check_failed",
+  "memctx_debug_log_bypass",
+  "memctx_server_work_mem_limit"
+ ],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [
+  "src/query/query_executor.c",
+  "src/query/memoize.cpp"
+ ],
+ "requires": [
+  "memctx_grant_acquire"
+ ],
+ "watch": [
+  "src/query/query_executor.c",
+  "src/query/memoize.cpp",
+  "src/query/memoize.hpp",
+  "src/query/parallel/px_query_execute/px_query_task.cpp"
+ ],
+ "fakes": "memctx_get_thread_state(thread_local), memctx_check_failed(횟수), memctx_debug_log_bypass, memctx_server_work_mem_limit(64GiB), 그리고 clear 가 세 TU 밖에서 부르는 xcache_uses_clones(false)·hjoin_rtf_free_list·hjoin_px_exchange_destroy(무동작)·db_change_private_heap(0)·cubthread::get_entry(넘기기만). 실코드: memory_context.c(TU), query_executor.c(qexec_clear_xasl_for_parallel_aptr), memoize.cpp(memoize::storage, clear_memoize_storage, release_memoize_grant). XASL 노드는 type(SCAN_PROC)·memoize_storage 말고 0.",
+ "note": "실행: python3 -m tools.harness.unitseam run --rev <rev> --file src/base/memory_context.c --mode server --test unit/query/memoize.aptr_grant/test.cpp --seam memctx_get_thread_state,memctx_check_failed,memctx_debug_log_bypass,memctx_server_work_mem_limit --appendix unit/query/memoize.aptr_grant/hooks.cpp --extra src/query/query_executor.c,src/query/memoize.cpp. 수정 전 c277b9236: A1 FAIL(worker_reserved 816, main −816 — 코어와 같은 값), A2 PASS. 수정 bb0cd0369: release·debug 2/2 PASS. 변이 mut_no_worker_release(워커 clear 의 release_memoize_grant 삭제, debug): A1 FAIL + 해제 자리의 debug 검사 2건(그랜트 주인 아님·예약보다 많은 해제).",
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "CTP sql debug(goto-c277b9236) 코어 /data/core/core.transaction.2127495.sohee.1797034526 — 요청 스레드 2개 reserved −816, 병렬 쿼리 워커 +1632",
+  "date": "2026-12-12",
+  "verified": [
+   "c277b9236(수정 전) A1 FAIL(816 / −816)",
+   "bb0cd0369 release·debug A1·A2 PASS",
+   "mut_no_worker_release(debug) A1 FAIL, memctx_check_failed 2건"
+  ]
+ }
+}

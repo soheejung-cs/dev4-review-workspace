@@ -26,12 +26,13 @@
   "src/query/subquery_cache.c"
  ],
  "fakes": "memctx_get_thread_state(thread_local MEMCTX_THREAD), memctx_check_failed(횟수·마지막 사유), memctx_debug_log_bypass(로그 없음), memctx_server_work_mem_limit(케이스가 정한 L — 실코드는 파라미터나 기계에서 계산). 그 밖은 실코드: memory_context.c(대상 TU). 범위 256MiB·스레드 캐시 256KiB·bypass 1MiB(memory_context.api 와 같음). prm_get_*·db_Io_page_size 는 seam 한 함수 안에서만 쓰여 자동 stub.",
- "note": "L4 는 NDEBUG 가 없을 때만(debug 빌드 트리 플래그) 등록된다. B2 의 끝(살아 있는 그랜트 보고)도 debug 만. B7 은 다른 스레드에서의 해제가 서버 합(I1)은 지키지만 그랜트를 받은 스레드의 예산·정확한 합은 못 고친다는 것을 보인다 — 그래서 xasl_merge_stats 가 리더 저장소를 워커에서 지우지 않게 바꿨다(2be5fa08f). 변이(release 플래그, 2be5fa08f): mut_reset_keeps_large(reset 이 큰 청크를 안 놓음) → L3 FAIL, mut_flush_keeps_reserved(flush 가 예약 델타를 안 비움) → B3·B7 FAIL, mut_grant_over_ceiling(하한·상한 자르기 삭제) → G1·G4·G6 FAIL, mut_release_not_once(release 가 그랜트를 비우지 않음) → B1·B3·B4 FAIL.",
+ "note": "L4 는 NDEBUG 가 없을 때만(debug 빌드 트리 플래그) 등록된다. B2 의 끝(살아 있는 그랜트 보고)도 debug 만. B7 은 다른 스레드에서의 해제가 서버 합(I1)은 지키지만 그랜트를 받은 스레드의 예산·정확한 합은 못 고친다는 것을 보인다 — 그래서 xasl_merge_stats 가 리더 저장소를 워커에서 지우지 않게 바꿨다(2be5fa08f). 변이(release 플래그, 2be5fa08f): mut_reset_keeps_large(reset 이 큰 청크를 안 놓음) → L3 FAIL, mut_flush_keeps_reserved(flush 가 예약 델타를 안 비움) → B3·B7 FAIL, mut_grant_over_ceiling(하한·상한 자르기 삭제) → G1·G4·G6 FAIL, mut_release_not_once(release 가 그랜트를 비우지 않음) → B1·B3·B4 FAIL. B8(debug, bb0cd0369~): 그랜트를 받은 스레드가 아닌 곳의 reserve·release 와 예약보다 많은 해제를 그 자리에서 보고(memctx_check_failed 3건).",
  "origin": {
   "jira": "CBRD-28848",
   "finding": "2단계 구현 단위 계약(plan ~/dev/utils/harness-out/impl/CBRD-28848-p2/plan.json)",
   "date": "2026-12-12",
   "verified": [
+   "bb0cd0369 release 16/16·debug 18/18(B8 포함) PASS",
    "c277b9236(최종 HEAD) release 16/16·debug 17/17 PASS",
    "2be5fa08f release(build_x86_64_release 플래그) 16/16 PASS, debug(build_x86_64_debug) 17/17 PASS(L4 포함)",
    "변이 4종 모두 감지(위 note)",

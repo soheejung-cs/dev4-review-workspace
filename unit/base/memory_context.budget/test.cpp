@@ -29,6 +29,8 @@
  *   B7 [contract] two threads: a grant taken on one and released on the other keeps I1 (the counter plus both
  *       deltas is back at its start, and so is the counter after both trims); the releasing thread finds no budget
  *       of the other's
+ *   B8 [contract] (debug build) a reservation or a release made on a thread that did not acquire the grant, and a
+ *       thread releasing more than it reserved, are each reported at the call (bb0cd0369)
  *   L1 [contract] large chunk: 16 byte aligned, outside the range, counted in the context, the thread and the
  *       server; memctx_free_large gives it back
  *   L2 [contract] calloc_large is zeroed (2 MiB); a chunk of no context is plain (no count anywhere)
@@ -510,6 +512,37 @@ TEST_CASE ("B7 a release on another thread keeps the sum", "[contract]")
   /* the exact sum of this thread kept its reservations: give them back for the next cases */
   tl_state.reserved -= (int64_t) (3 * MIB + 100 * 1024);
 }
+
+#if !defined (NDEBUG)
+TEST_CASE ("B8 (debug) a reserve or a release off the grant's thread stops at its site", "[contract]")
+{
+  g_limit = 1024 * GIB;
+  flush ();
+  MEMCTX_GRANT g;
+  memset (&g, 0, sizeof (g));
+
+  (void) memctx_grant_acquire (nullptr, &g, 8 * MIB, 0);
+  memctx_grant_reserve (nullptr, &g, 4096);
+  CHECK (g.owner == &tl_state);
+  const int before = g_check_failed.load ();
+  std::string reserve_msg, release_msg;
+  std::thread t ([&] ()
+  {
+    memctx_grant_reserve (nullptr, &g, 8192);	/* +4096 here: not the grant's thread */
+    reserve_msg = g_last_check;
+    memctx_grant_release (nullptr, &g);	/* -8192 here, which reserved 4096: both checks */
+    release_msg = g_last_check;
+    memctx_thread_trim (&tl_state);
+  });
+  t.join ();
+  CHECK (g_check_failed.load () == before + 3);
+  CHECK (reserve_msg.find ("another thread than its grant") != std::string::npos);
+  CHECK (release_msg.find ("released more than it reserved") != std::string::npos);
+  /* this thread's exact sum kept its 4096: give it back for the next cases */
+  tl_state.reserved -= 4096;
+  flush ();
+}
+#endif
 
 /* ---------------------------------------------------------------------------------------- */
 /* large chunks */
