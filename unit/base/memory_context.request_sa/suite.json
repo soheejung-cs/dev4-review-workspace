@@ -1,0 +1,38 @@
+{
+ "name": "CBRD-28848 3단계 요청 구간(SA) — db_private_alloc/free/realloc·db_clear_private_heap 를 실제 memory_context.c·lea 와 함께: 구간 안은 요청 컨텍스트(1MiB 초과는 lea, lea_dirty), 끝에 reset(세대 +1)과 dirty 일 때만 lea clear, 메서드 호출(EXIT_SERVER_IN_METHOD_CALL)의 안쪽 enter/exit 는 깊이 2→1 로 바깥 요청을 reset 하지 않음, 요청 끝 뒤 free no-op·realloc 거절(카운터), memctx_request_context=no 면 lea, 창 안의 base 전환",
+ "file": "src/base/memory_context.c",
+ "mode": "sa",
+ "seams": [
+  "memctx_check_failed",
+  "memctx_debug_log_bypass"
+ ],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [
+  "src/base/memory_alloc.c",
+  "src/heaplayers/lea_heap.c"
+ ],
+ "requires": [
+  "memctx_request_begin",
+  "memctx_request_end",
+  "memctx_switch_to_base"
+ ],
+ "watch": [
+  "src/base/memory_context.h",
+  "src/base/memory_alloc.c",
+  "src/base/memory_alloc.h",
+  "src/communication/network_interface_cl.c",
+  "src/method/query_method.cpp",
+  "src/heaplayers/lea_heap.c"
+ ],
+ "fakes": "db_is_utility_thread(false), db_on_server(0 에서 시작 — enter/exit 흉내가 올리고 내림), memctx_check_failed(횟수), memctx_debug_log_bypass(로그 없음), prm_Def(use_system_malloc=no). enter_server/exit_server 는 network_interface_cl.c 의 enter_server_no_thread_entry/exit_server_no_thread_entry 의 메모리 단계를 그대로 옮긴 것(TU 가 크고 의존이 많아 흉내), 메서드 호출 매크로는 query_method.cpp:67-77 을 그대로. 그 밖은 실코드: memory_context.c(대상 TU, SA: 프로세스 전역 memctx_Sa_thread), memory_alloc.c, lea_heap.c(+malloc_2_8_3.c). 범위 64MiB·캐시 256KiB·bypass 1MiB·요청 컨텍스트 켬, hooks.cpp 가 요청 스위치를 바꿈. er_set/er_errid/er_clear(마지막 오류 번호 — realloc 거절이 세운다), prm_Def 의 er_log_debug(no).",
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "3단계 계획(plan CBRD-28848-p3, 사용자 승인 Q1~Q8 (a)) — 요청 구간·SA 깊이 카운터·늦은 해제",
+  "design": "claude-workspace/projects/CBRD-28848/3단계-계획초안.md",
+  "date": "2026-12-12",
+  "verified": [
+   "f0b900905 release 5/5 PASS, debug 5/5 PASS"
+  ]
+ }
+}

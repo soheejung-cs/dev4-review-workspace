@@ -1,0 +1,17 @@
+diff --git a/src/base/memory_context.c b/src/base/memory_context.c
+index c7aeb3266..1f2c56769 100644
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -2105,9 +2105,10 @@ memctx_request_end (THREAD_ENTRY * thread_p)
+ #endif /* !NDEBUG */
+       ts->depth = 0;
+     }
+-  else if (--ts->depth > 0)
++  else
+     {
+-      return false;
++      /* the mutation: the end closes whatever the depth (a bracket tied to db_on_server) */
++      ts->depth = 0;
+     }
+ 
+   if (request != NULL)

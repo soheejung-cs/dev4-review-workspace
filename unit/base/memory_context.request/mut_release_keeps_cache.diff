@@ -1,0 +1,12 @@
+diff --git a/src/base/memory_context.c b/src/base/memory_context.c
+index c7aeb3266..6aebb988b 100644
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -1027,7 +1027,6 @@ memctx_thread_release (MEMCTX_THREAD * ts)
+       ts->request = NULL;
+     }
+   /* lea_dirty stays: the private heap is not cleared here, the next request's end clears it */
+-  memctx_thread_return_cache (ts);
+ }
+ 
+ /*

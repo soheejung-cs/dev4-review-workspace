@@ -1,0 +1,45 @@
+{
+ "name": "CBRD-28848 3단계 요청 컨텍스트(server) — 구간 begin/end(요청 컨텍스트가 base·current, 끝에 reset·세대 +1·trim), 깊이 중첩(안쪽 end 는 reset 안 함), 늦은 해제·realloc no-op+카운터(다시 깎인 주소는 구별 못 함 = 한계), 남의 스레드 해제·realloc no-op(pthread), memctx_request_context=no, retire 반환(memctx_thread_release), memctx_request_max_chunk, 지연 실행 컨텍스트(memctx_init_lazy), conf 기반 예약·L 식, debug live 수·오용 보고",
+ "file": "src/base/memory_context.c",
+ "mode": "server",
+ "seams": [
+  "memctx_get_thread_state",
+  "memctx_check_failed",
+  "memctx_debug_log_bypass"
+ ],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "requires": [
+  "memctx_request_begin",
+  "memctx_thread_release",
+  "memctx_init_lazy",
+  "memctx_reserve_compute"
+ ],
+ "watch": [
+  "src/base/memory_context.h",
+  "src/base/memory_alloc.c",
+  "src/thread/thread_entry_task.cpp",
+  "src/query/parallel/px_worker_manager_global.cpp"
+ ],
+ "fakes": "memctx_get_thread_state(thread_local — 스레드마다 엔트리 하나), memctx_check_failed(횟수), memctx_debug_log_bypass(로그 없음). 실코드: memory_context.c. 범위 256MiB·캐시 256KiB·bypass 1MiB·요청 컨텍스트 켬, hooks.cpp 가 static memctx_Request_enabled 를 바꿈.",
+ "mutations": {
+  "mut_no_epoch_check.diff": "세대 검사 빼기 — Q3 FAIL 기대",
+  "mut_no_owner_check.diff": "주인 검사 빼기 — Q4 FAIL 기대",
+  "mut_depth_ignored.diff": "깊이 무시(안쪽 end 도 reset) — Q2 FAIL 기대",
+  "mut_release_keeps_cache.diff": "retire 반환 빼기 — Q6 FAIL 기대"
+ },
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "3단계 계획(plan CBRD-28848-p3, 사용자 승인 Q1~Q8 (a)) + 조정자 추가 요청(지연 실행 컨텍스트, conf 기반 memctx_reserve_size)",
+  "design": "claude-workspace/projects/CBRD-28848/3단계-계획초안.md",
+  "date": "2026-12-12",
+  "verified": [
+   "f0b900905(CBRD-28848-p3 HEAD) release 10/10 PASS, debug 11/11 PASS(D2 포함)",
+   "mut_no_epoch_check.diff: Q2·Q3 FAIL",
+   "mut_no_owner_check.diff: Q4 FAIL",
+   "mut_depth_ignored.diff: Q2·Q5 FAIL",
+   "mut_release_keeps_cache.diff: Q6 FAIL",
+   "base bb0cd0369: 대상 함수(memctx_request_begin 등) 없음 — 적용 안 됨"
+  ]
+ }
+}

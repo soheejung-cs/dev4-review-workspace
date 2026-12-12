@@ -1,0 +1,39 @@
+diff --git a/src/base/memory_context.c b/src/base/memory_context.c
+index c7aeb3266..979537b78 100644
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -1780,7 +1780,7 @@ memctx_ptr_is_live (MEMCTX_THREAD * ts, const void *ptr)
+     {
+       const MEMCTX_CHUNK *chunk = (const MEMCTX_CHUNK *) ((const char *) ptr - MEMCTX_CHUNK_HEADER_SIZE);
+ 
+-      return chunk->epoch == ctx->epoch;
++      return true;
+     }
+   return true;
+ }
+@@ -1816,11 +1816,7 @@ memctx_free_checked_slow (MEMCTX_THREAD * ts, void *ptr)
+       memctx_refused ("a free on a thread that does not own the chunk's context", ptr);
+       return false;
+     }
+-  if (chunk->epoch != ctx->epoch)
+-    {
+-      memctx_refused ("a free of a chunk of an older epoch of its context (after its reset)", ptr);
+-      return false;
+-    }
++
+ #if !defined (NDEBUG)
+   /* the thread the caller named must be the calling one (a THREAD_ENTRY of another thread passed down) */
+   if (!memctx_check_ctx (ctx, "free"))
+diff --git a/src/base/memory_context.h b/src/base/memory_context.h
+index e0682e674..5f4ecaab6 100644
+--- a/src/base/memory_context.h
++++ b/src/base/memory_context.h
+@@ -514,7 +514,7 @@ memctx_free_checked (MEMCTX_THREAD * ts, void *ptr)
+     const MEMCTX_CHUNK *chunk = (const MEMCTX_CHUNK *) ((char *) ptr - MEMCTX_CHUNK_HEADER_SIZE);
+     MEMCTX *ctx = blk->owner;
+ 
+-    if (likely (ctx != NULL && ctx->ts == ts && chunk->epoch == ctx->epoch && chunk->cls < MEMCTX_NUM_CLASSES))
++    if (likely (ctx != NULL && ctx->ts == ts && chunk->cls < MEMCTX_NUM_CLASSES))
+       {
+ 	*(void **) ptr = ctx->freelist[chunk->cls];
+ 	ctx->freelist[chunk->cls] = ptr;

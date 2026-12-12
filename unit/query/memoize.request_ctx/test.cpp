@@ -1,0 +1,402 @@
+/*
+ * CBRD-28848 phase 3 -- memoize's and the subquery cache's entries in contexts of their own (src/query/memoize.cpp,
+ * src/query/subquery_cache.c) under the running execution's context.
+ *
+ *   M1  [contract] a storage with a context: its keys come from it (a child of the execution context);
+ *       clear_memoize_storage () deletes it with the entries, nothing refused, nothing left live
+ *   M2  [contract] the execution context goes first (an exit that did not clear the storage): its delete empties the
+ *       storage and the storage forgets the context; the storage's later clear on another thread (a decache) touches
+ *       no context and frees it
+ *   M3  [contract] no execution context (a parallel worker's storage, which the main thread clears): no context, the
+ *       keys from the fixed allocator as before
+ *   M4  [contract] the trace's size: a storage with a context and one without, holding the same entries, have the
+ *       same size (the allocator's link is left out)
+ *   C1  [contract] the subquery cache's size: its starting size leaves the grant and the link out -- the size of the
+ *       cache's own fields, as before they existed (48 bytes: a mirror of the structure without them)
+ *   C2  [contract] a subquery cache under an execution context: a child context; sq_cache_destroy () deletes it; the
+ *       execution context going first empties the table and the cache forgets the context, and the destroy that
+ *       follows touches no context
+ *
+ * Real code: memory_context.c (TU), memoize.cpp (extra: memoize::storage, clear_memoize_storage ()),
+ * subquery_cache.c (extra: sq_cache_initialize (), sq_cache_destroy ()), memory_hash.c (extra: mht_*).  Faked:
+ * memctx_get_thread_state () (thread_local), memctx_check_failed () (counts), memctx_debug_log_bypass () (no log),
+ * memctx_server_work_mem_limit () (64 GiB), db_change_private_heap () (no heap), cubthread::get_entry () (passed
+ * along only), the fixed heap of mht (malloc), prm_Def (max_subquery_cache_size 2 MB, er_log_debug no).  Storages are
+ * match-only with no key column (no DB_VALUE is copied), so no primitive type code runs; the caches hold no entry.
+ */
+#include "catch.hpp"
+
+#include "memory_context.h"
+#include "memory_alloc.h"
+#include "memory_hash.h"
+#include "memoize.hpp"
+#include "subquery_cache.h"
+#include "system_parameter.h"
+#include "thread_entry.hpp"
+#include "xasl.h"
+
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <string>
+#include <thread>
+#include <vector>
+
+/* ---- fakes ---- */
+static thread_local MEMCTX_THREAD tl_state;
+
+MEMCTX_THREAD *
+memctx_get_thread_state (cubthread::entry *)
+{
+  return &tl_state;
+}
+
+static std::atomic<int> g_check_failed {0};
+static std::string g_last_check;
+
+void
+memctx_check_failed (const char *what, const void *)
+{
+  g_check_failed++;
+  g_last_check = what;
+}
+
+void
+memctx_debug_log_bypass (INT64, size_t)
+{
+}
+
+uint64_t
+memctx_server_work_mem_limit (void)
+{
+  return (uint64_t) 64 * 1024 * 1024 * 1024;
+}
+
+static std::atomic<int> g_heap0_windows {0};
+
+HL_HEAPID
+db_change_private_heap (cubthread::entry *, HL_HEAPID heap_id)
+{
+  if (heap_id == 0)
+    {
+      g_heap0_windows++;
+    }
+  return 0;
+}
+
+namespace cubthread
+{
+  entry &
+  get_entry (void)
+  {
+    static entry *none = nullptr;
+    return *none;		/* passed along to db_change_private_heap () only */
+  }
+}
+
+/* mht's entry heap */
+HL_HEAPID
+db_create_fixed_heap (int, int)
+{
+  return (HL_HEAPID) 1;
+}
+
+void
+db_destroy_fixed_heap (HL_HEAPID)
+{
+}
+
+void *
+db_fixed_alloc (HL_HEAPID, size_t size)
+{
+  return malloc (size);
+}
+
+void
+db_fixed_free (HL_HEAPID, void *ptr)
+{
+  free (ptr);
+}
+
+SYSPRM_PARAM prm_Def[PRM_LAST_ID + 1] = { };
+static bool
+boot_params ()
+{
+  prm_Def[PRM_ID_MAX_SUBQUERY_CACHE_SIZE].datatype = PRM_BIGINT;
+  prm_Def[PRM_ID_MAX_SUBQUERY_CACHE_SIZE].value.v.bi = 2 * 1024 * 1024;
+  prm_Def[PRM_ID_ER_LOG_DEBUG].datatype = PRM_BOOLEAN;
+  prm_Def[PRM_ID_ER_LOG_DEBUG].value.v.b = false;
+  return true;
+}
+static const bool params_booted = boot_params ();
+
+static void
+backend ()
+{
+  static const MEMCTX_CONFIG config = { true, (size_t) 128 << 20, (size_t) 256 << 10, (size_t) 1 << 20, true, 0 };
+  static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
+  REQUIRE (once);
+}
+
+alignas (64) static unsigned char g_entry_bytes[sizeof (cubthread::entry)];
+
+static cubthread::entry *
+entry_p ()
+{
+  return reinterpret_cast<cubthread::entry *> (g_entry_bytes);
+}
+
+/* a match-only storage with no key column, as new_memoize_storage () leaves it (its grant aside) */
+static memoize::storage *
+make_storage (MEMCTX *parent)
+{
+  memoize::storage *s = (memoize::storage *) malloc (sizeof (memoize::storage));
+
+  REQUIRE (s != nullptr);
+  s = new (s) memoize::storage (entry_p (), (size_t) 2 * 1024 * 1024, 0, 0, nullptr, true);
+  std::vector<DB_VALUE *> keys;
+  std::vector<const TP_DOMAIN *> domains;
+  s->init (keys, domains);
+  if (parent != nullptr)
+    {
+      s->attach_context (entry_p (), parent);
+    }
+  return s;
+}
+
+/* n distinct puts are one key here (no key column): put it, then look it up n times */
+static void
+fill (memoize::storage *s, int n)
+{
+  (void) s->begin_key ();
+  REQUIRE (s->put () == memoize::result_code::SUCCESS);
+  for (int i = 0; i < n; i++)
+    {
+      CHECK (s->has_key ());
+      (void) s->key_hash ();
+    }
+}
+
+static void
+zero_node (XASL_NODE * node)
+{
+  memset ((void *) node, 0, sizeof (*node));
+  node->type = SCAN_PROC;
+}
+
+static MEMCTX *
+child_of (MEMCTX *parent, const char *name)
+{
+  for (MEMCTX *c = parent->first_child; c != nullptr; c = c->next_sibling)
+    {
+      if (strcmp (c->name, name) == 0)
+	{
+	  return c;
+	}
+    }
+  return nullptr;
+}
+
+TEST_CASE ("M1 a storage's entries in its context, deleted with it", "[contract]")
+{
+  backend ();
+  const int live = tl_state.live_contexts;
+  const uint64_t refused = memctx_foreign_free_count ();
+  MEMCTX exec;
+  REQUIRE (memctx_init_lazy (&exec, "qexec_execute_query", MEMCTX_GENERAL, nullptr) == NO_ERROR);
+  tl_state.query = &exec;
+
+  XASL_NODE node;
+  zero_node (&node);
+  node.memoize_storage = make_storage (&exec);
+  MEMCTX *ctx = child_of (&exec, "memoize");
+  REQUIRE (ctx != nullptr);
+  CHECK (tl_state.live_contexts == live + 2);
+  const int windows = g_heap0_windows;
+  fill (node.memoize_storage, 50);
+  CHECK (g_heap0_windows == windows);	/* no heap-0 window: the context is switched in */
+  CHECK (memctx_mem_allocated (ctx, false) > 0);
+
+  clear_memoize_storage (entry_p (), &node);
+  CHECK (node.memoize_storage == nullptr);
+  CHECK (child_of (&exec, "memoize") == nullptr);
+  CHECK (tl_state.live_contexts == live + 1);
+  CHECK (memctx_foreign_free_count () == refused);
+  CHECK (g_check_failed == 0);
+
+  memctx_delete (&exec);
+  tl_state.query = nullptr;
+  CHECK (tl_state.live_contexts == live);
+  memctx_thread_trim (&tl_state);
+}
+
+TEST_CASE ("M2 the execution context goes first: the storage empties and forgets it", "[contract]")
+{
+  backend ();
+  const int live = tl_state.live_contexts;
+  const uint64_t refused = memctx_foreign_free_count ();
+  MEMCTX exec;
+  REQUIRE (memctx_init_lazy (&exec, "qexec_execute_query", MEMCTX_GENERAL, nullptr) == NO_ERROR);
+  tl_state.query = &exec;
+
+  XASL_NODE node;
+  zero_node (&node);
+  node.memoize_storage = make_storage (&exec);
+  fill (node.memoize_storage, 10);
+  const size_t size = node.memoize_storage->get_current_size ();
+
+  /* the execution ends without clearing the storage */
+  memctx_delete (&exec);
+  tl_state.query = nullptr;
+  CHECK (tl_state.live_contexts == live);
+  /* the trace's counts and size stay readable */
+  CHECK (node.memoize_storage->get_current_size () == size);
+
+  /* the clone's decache, on another thread */
+  std::thread other ([&node] ()
+  {
+    clear_memoize_storage (entry_p (), &node);
+  });
+  other.join ();
+  CHECK (node.memoize_storage == nullptr);
+  CHECK (memctx_foreign_free_count () == refused);
+  CHECK (g_check_failed == 0);
+  memctx_thread_trim (&tl_state);
+}
+
+TEST_CASE ("M3 no execution context: no context, the allocators as before", "[contract]")
+{
+  backend ();
+  const int live = tl_state.live_contexts;
+  REQUIRE (tl_state.query == nullptr);
+  XASL_NODE node;
+  zero_node (&node);
+  node.memoize_storage = make_storage (nullptr);
+  CHECK (tl_state.live_contexts == live);
+  const int windows = g_heap0_windows;
+  fill (node.memoize_storage, 5);
+  CHECK (g_heap0_windows > windows);	/* the heap-0 windows of before */
+  clear_memoize_storage (entry_p (), &node);
+  CHECK (node.memoize_storage == nullptr);
+  CHECK (tl_state.live_contexts == live);
+  CHECK (g_check_failed == 0);
+}
+
+TEST_CASE ("M4 the trace's size does not count the allocator's link", "[contract]")
+{
+  backend ();
+  MEMCTX exec;
+  REQUIRE (memctx_init_lazy (&exec, "qexec_execute_query", MEMCTX_GENERAL, nullptr) == NO_ERROR);
+  tl_state.query = &exec;
+  memoize::storage *with = make_storage (&exec);
+  memoize::storage *without = make_storage (nullptr);
+  fill (with, 3);
+  fill (without, 3);
+  CHECK (with->get_current_size () == without->get_current_size ());
+
+  XASL_NODE a, b;
+  zero_node (&a);
+  zero_node (&b);
+  a.memoize_storage = with;
+  b.memoize_storage = without;
+  clear_memoize_storage (entry_p (), &a);
+  clear_memoize_storage (entry_p (), &b);
+  memctx_delete (&exec);
+  tl_state.query = nullptr;
+  memctx_thread_trim (&tl_state);
+  CHECK (g_check_failed == 0);
+}
+
+/* the subquery cache's own fields, as they were before the grant and the link (subquery_cache.h) */
+struct sq_cache_own_fields
+{
+  SQ_KEY *sq_key_struct;
+  MHT_TABLE *ht;
+  UINT64 size_max;
+  UINT64 size;
+  bool enabled;
+  struct
+  {
+    int hit;
+    int miss;
+  } stats;
+};
+
+static SQ_CACHE *
+make_sq_node (XASL_NODE * node, SQ_KEY * key_struct)
+{
+  zero_node (node);
+  SQ_CACHE *c = (SQ_CACHE *) calloc (1, sizeof (SQ_CACHE));
+  REQUIRE (c != nullptr);
+  memset (key_struct, 0, sizeof (*key_struct));
+  c->sq_key_struct = key_struct;
+  node->sq_cache = c;
+  return c;
+}
+
+TEST_CASE ("C1 the subquery cache's size leaves the grant and the link out", "[contract]")
+{
+  backend ();
+  XASL_NODE node;
+  SQ_KEY key_struct;
+  SQ_CACHE *c = make_sq_node (&node, &key_struct);
+  REQUIRE (sq_cache_initialize (entry_p (), &node) == NO_ERROR);
+  const UINT64 own = (UINT64) sizeof (sq_cache_own_fields);
+  CHECK (own == 48);
+  /* what sq_cache_initialize () adds after the structure: the table, its entries, the key struct, no key value */
+  const int actual_entries = mht_calculate_htsize ((unsigned int) ((2 * 1024 * 1024) / SQ_CACHE_EXPECTED_ENTRY_SIZE));
+  const UINT64 expected = own + sizeof (MHT_TABLE) + sizeof (HENTRY) * MAX (2, actual_entries / 2 + 1)
+    + sizeof (HENTRY_PTR) * actual_entries + sizeof (SQ_KEY);
+  CHECK (c->size == expected);
+  sq_cache_destroy (entry_p (), c);
+  memctx_thread_trim (&tl_state);
+  free (c);
+}
+
+TEST_CASE ("C2 a subquery cache's context: deleted by its destroy, or forgotten when the execution goes first", "[contract]")
+{
+  backend ();
+  const int live = tl_state.live_contexts;
+  const uint64_t refused = memctx_foreign_free_count ();
+  MEMCTX exec;
+  REQUIRE (memctx_init_lazy (&exec, "qexec_execute_query", MEMCTX_GENERAL, nullptr) == NO_ERROR);
+  tl_state.query = &exec;
+
+  /* the destroy deletes it */
+  XASL_NODE node;
+  SQ_KEY key_struct;
+  SQ_CACHE *c = make_sq_node (&node, &key_struct);
+  REQUIRE (sq_cache_initialize (entry_p (), &node) == NO_ERROR);
+  REQUIRE (c->memctx_link.ctx != nullptr);
+  CHECK (c->memctx_link.ctx->parent == &exec);
+  CHECK (tl_state.live_contexts == live + 2);
+  sq_cache_destroy (entry_p (), c);
+  CHECK (c->memctx_link.ctx == nullptr);
+  CHECK (tl_state.live_contexts == live + 1);
+
+  /* the execution goes first */
+  REQUIRE (sq_cache_initialize (entry_p (), &node) == NO_ERROR);
+  REQUIRE (c->memctx_link.ctx != nullptr);
+  memctx_delete (&exec);
+  tl_state.query = nullptr;
+  CHECK (c->memctx_link.ctx == nullptr);
+  CHECK (tl_state.live_contexts == live);
+  /* the grant is its thread's (phase 2): released there, then the clone's decache on another thread */
+  memctx_grant_release (entry_p (), &c->mem_grant);
+  std::thread other ([c] ()
+  {
+    sq_cache_destroy (entry_p (), c);
+  });
+  other.join ();
+  CHECK (c->ht == nullptr);
+  CHECK (memctx_foreign_free_count () == refused);
+  CHECK (g_check_failed == 0);
+
+  /* no execution: no context */
+  REQUIRE (sq_cache_initialize (entry_p (), &node) == NO_ERROR);
+  CHECK (c->memctx_link.ctx == nullptr);
+  sq_cache_destroy (entry_p (), c);
+  memctx_thread_trim (&tl_state);
+  free (c);
+}

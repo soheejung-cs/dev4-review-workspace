@@ -1,0 +1,38 @@
+{
+ "name": "CBRD-28848 3단계 memoize·서브쿼리 캐시의 컨텍스트 — 실행 컨텍스트의 자식(\"memoize\"·\"sq_cache\")에 항목을 두고 clear/destroy 가 지움, 실행 컨텍스트가 먼저 가면 콜백이 비우고 잊음(뒤의 다른 스레드 clear 는 컨텍스트를 안 건드림), 실행 컨텍스트 없는 스레드(병렬 워커)는 예전 할당기, trace 크기에 할당기 연결(과 서브쿼리 캐시의 그랜트)을 넣지 않음",
+ "file": "src/base/memory_context.c",
+ "mode": "server",
+ "seams": [
+  "memctx_get_thread_state",
+  "memctx_check_failed",
+  "memctx_debug_log_bypass",
+  "memctx_server_work_mem_limit"
+ ],
+ "appendix": "",
+ "test": "test.cpp",
+ "extra": [
+  "src/query/memoize.cpp",
+  "src/query/subquery_cache.c",
+  "src/base/memory_hash.c"
+ ],
+ "requires": [
+  "memctx_init_lazy",
+  "memctx_request_begin"
+ ],
+ "watch": [
+  "src/query/memoize.cpp",
+  "src/query/memoize.hpp",
+  "src/query/subquery_cache.c",
+  "src/query/subquery_cache.h",
+  "src/base/memory_context.h"
+ ],
+ "fakes": "memctx_get_thread_state(thread_local), memctx_check_failed(횟수), memctx_debug_log_bypass, memctx_server_work_mem_limit(64GiB), db_change_private_heap(힙 없음, heap 0 창 수를 셈), cubthread::get_entry(넘기기만), mht 의 고정 힙(db_create_fixed_heap/db_fixed_alloc/db_fixed_free/db_destroy_fixed_heap = malloc), prm_Def(max_subquery_cache_size 2MB, er_log_debug no). 저장소는 키 열 없는 match-only(값 복제 없음 — 기본 타입 코드 안 탐), 서브쿼리 캐시는 항목 없음.",
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "3단계 계획 Q5-a(memoize·서브쿼리 캐시를 실행 컨텍스트 자식으로) — 계획의 '없으면 base' 대신 실행 컨텍스트 없는 스레드는 예전 할당기(병렬 aptr job 의 저장소를 메인이 작업 뒤에 읽고 지움)",
+  "date": "2026-12-12",
+  "verified": [
+   "f0b900905 release 6/6 PASS, debug 6/6 PASS"
+  ]
+ }
+}
