@@ -15,6 +15,9 @@
   python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/before_sum.cfg --expect violation --no-deadlock
   python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/cross.cfg      --expect violation --no-deadlock
   python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/cross_sum.cfg  --expect ok        --no-deadlock --workers 4
+  python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/after_aptr_small.cfg  --expect ok        --no-deadlock --workers 4
+  python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/before_aptr.cfg       --expect violation --no-deadlock
+  python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/before_aptr_exact.cfg --expect violation --no-deadlock
   ```
 
 ## 무엇을 모델로 했나
@@ -33,6 +36,7 @@
 | `End(t)` | `qexec_execute_query ()` scope_exit: `memctx_budget_end`(debug granted 0) → 바깥 실행이면 `assert (memctx_ts->reserved == before)` → `memctx_thread_trim` → `memctx_account_flush`(delta_reserved 를 카운터로). 그 앞의 `qexec_clear_xasl ()` 가 모든 연산자를 clear 하므로 End 는 그 스레드의 연산자가 모두 놓였을 때만 |
 | `Trim(t)` | `qexec_gby_px_worker ()` 라운드 끝 `memctx_thread_trim`(실행 밖 풀 스레드) |
 | `CrossClear(t, o)` (CROSS_RELEASE) | 2be5fa08f 이전 `xasl_merge_stats ()` — 병렬 스캔 워커가 trace 를 합치며 `clear_memoize_storage (nullptr, dst_node)` 로 리더 저장소를 지움. 2be5fa08f 는 `trace_dropped` 표시로 바꿔 리더의 clear 만 놓는다 |
+| `JobClear(j2)` / `MainClear(j2)` (APTR_JOBS) | 병렬 aptr job: t2(px_query_task 워커)가 t1 실행의 블록을 돌며 memoize 저장소를 만듦(`new_memoize_storage` — 그랜트·예약이 워커에) → 워커의 `qexec_clear_xasl_for_parallel_aptr ()` 는 저장소를 지우지 않고 메인에 넘김(trace 수치) → t1 의 `qexec_clear_xasl ()` → `clear_memoize_storage ()`. APTR_RELEASE_ON_WORKER = TRUE 는 bb0cd0369 의 `release_memoize_grant ()`(워커 clear 에서 그랜트만 놓음), FALSE 는 c277b9236 |
 | `Exit` + LEAK_ON_ERROR | 결함 변이: 오류 출구가 release 없이 연산자 상태만 버림(예: `hjoin_build_start` 의 실패 반환 3곳이 `delete bs` 전에 release 를 안 했다면) |
 
 ## 성질
@@ -41,6 +45,7 @@
 - `I3_GrantBounds`(계약 I2) — 그랜트는 [min(하한, 상한), 상한].
 - `BudgetExact` — 실행 중 예산의 granted = 그 실행(serial)의 살아 있는 그랜트 합. `BudgetClean` — 실행이 끝나면 granted 0(`memctx_budget_end` debug 확인).
 - `ExactAtRest` — 실행이 끝나고 그 스레드 연산자가 없으면 정확한 예약 합 0(`qexec_execute_query` 바깥 끝 debug assert).
+- `OwnerReleases` — 그랜트는 받은 스레드에서만 놓인다(bb0cd0369 의 debug 검사 `memctx_grant_release`: owner 불일치). 
 - `QueryCap` — Q > 0 이면 granted ≤ Q + 하한 × 연산자 수. `DeltaBound` — 델타는 Batch 안. `NoDriftAtRest` — 연산자·델타가 없으면 카운터 0(표류 없음).
 
 ## 결과 (2026-12-12, TLC 2.19 / tla2tools 1.7.4, 워커 4)
@@ -52,6 +57,22 @@
 | before_sum (LEAK_ON_ERROR, I1 만) | 위반 | 위반 `I1_Sum` — 반례 4상태: t2(워커) w2 Start → Grow(예약 1, 델타 1) → Exit "error"(release 없이 버림): 델타 1 이 남는데 살아 있는 예약은 0 — 이후 모든 그랜트가 읽는 표류 |
 | cross (CROSS_RELEASE) | 위반 | 위반 `BudgetExact` — 반례 4상태: t1 Begin → a1 Start → t2 CrossClear(a1): t1 의 예산은 t2 의 사슬에 없어 granted 가 남는다 |
 | cross_sum (CROSS_RELEASE, 카운터 성질만, 실행 1·시작 1) | 성립 | 성립 — 상태 901,640 · 고유 93,214 · 깊이 22 · 5.8s (실행 2·시작 2 는 20분 안에 끝나지 않아 범위를 줄임) — 다른 스레드의 해제도 공유 카운터 합(I1)·한 번 해제(I2)는 지킨다; 깨지는 것은 주인 스레드의 예산·정확한 합(cross) |
+
+| after_aptr (APTR_JOBS, 수정, 시작 2) | 성립 | 시간 초과(1200s, 상태 저장소 0.9GB) — 범위를 줄인 after_aptr_small 로 판정 |
+| after_aptr_small (같은 것, 시작 1) | 성립 | 성립 — 상태 9,248,070 · 고유 614,130 · 깊이 29 · 81.2s |
+| before_aptr (APTR_JOBS, c277b9236) | 위반 | 위반 `OwnerReleases` — 반례 5상태: t1 Begin → t2 j2 Start(워커, 예산 없음) → JobClear(워커가 그랜트를 쥔 채 넘김) → MainClear(t1 이 놓음) = CTP 코어의 경로 |
+| before_aptr_exact (같은 것, ExactAtRest 만) | 위반 | 위반 `ExactAtRest` — 6상태: … → MainClear → t1 End 에서 t1 의 정확한 합이 −예약(코어: −816, 워커 +816) |
+
+(12-12 2회차 — 위 표의 after·after_q·before·before_sum·cross·cross_sum 은 APTR 변수를 더한 판으로 다시 돌려 같은 판정: after 819,959 · after_q 489,907 · before I2(3상태) · before_sum I1 · cross BudgetExact · cross_sum 119,626)
+
+## 왜 처음 판은 CTP 코어의 경로를 못 봤나
+처음 판(7b2f174)은 연산자마다 주인 스레드를 정해 두고 `Exit` 를 주인만 하게 했고, `End(t)` 의 선행 조건을 "그 스레드가 시작한 연산자가 모두 놓였다" 로
+두었다 — 곧 "연산자는 시작한 스레드가 clear 한다" 를 **전제**로 넣었다. 이 전제는 코드에서 확인한 것이 아니라 계획(Q4-a: 워커는 자기 클론·블록을 정리)에서
+가져왔고, 다른 스레드의 clear 는 `xasl_merge_stats` 한 곳(`CROSS_RELEASE`, before 로만)으로 다뤘다. 그런데 `qexec_clear_xasl_for_parallel_aptr ()` 는 memoize
+저장소를 의도적으로(trace 수치) 메인에 남긴다 — 코드의 clear 경로 지도(어느 clear 가 어느 연산자를 지우나)가 모델 밖에 있었다. 성질(I1 합·한 번 해제)은
+맞았지만, 모델이 허용한 행동이 코드가 할 수 있는 행동보다 좁았다. 고친 판은 job 연산자의 넘김(JobClear·MainClear)을 행동으로 넣고, 주인 아닌 해제를
+`OwnerReleases` 로 직접 잡는다. 남은 한계: 다른 clear 경로가 또 연산자를 넘기는지는 여전히 코드 대조로 본다 — 이번에 소비자 다섯의 clear 를
+`qexec_clear_xasl`·`qexec_clear_xasl_for_parallel_aptr`·워커 클론 clear(px_scan_task finalize, hjoin 2단계 워커) 세 갈래와 대조해 memoize 만 넘겨짐을 확인했다.
 
 ## 모델이 보지 않는 것
 - 블록 집계(`memctx_Server_in_use`): 1단계 `MemCtxBackend` 가 본다. 여기서 S 는 예약 카운터뿐 — 그랜트 식의 입력 범위(S ≤ L/2, L/2 < S < L, S ≥ L)는 ResVals 합으로 모두 닿는다(3+3+1 > 4, ≥ 8 은 두 스레드 합).
