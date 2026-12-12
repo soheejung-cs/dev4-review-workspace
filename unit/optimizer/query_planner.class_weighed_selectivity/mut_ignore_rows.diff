@@ -1,0 +1,13 @@
+diff --git a/src/optimizer/query_planner.c b/src/optimizer/query_planner.c
+index 75322e9d1..7377e7f91 100644
+--- a/src/optimizer/query_planner.c
++++ b/src/optimizer/query_planner.c
+@@ -16908,7 +16908,7 @@ qo_class_weighed_selectivity (QO_ENV * env, PT_NODE * node, double *selectivity)
+ 	      /* an NDV the class's statistics do not have: the column's, as without a histogram */
+ 	      infos[k]->ndv = (class_stats->ndv > 0) ? class_stats->ndv : saved_ndv[k];
+ 	    }
+-	  weight = qo_class_rows (nodes[0], i) * (two_nodes ? qo_class_rows (nodes[1], j) : 1.0);
++	  weight = 1.0;
+ 
+ 	  sel = qo_expr_selectivity_internal (env, node, true);
+ 	  weighed_sum += weight * sel;

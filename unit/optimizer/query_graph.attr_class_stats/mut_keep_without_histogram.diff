@@ -1,0 +1,13 @@
+diff --git a/src/optimizer/query_graph.c b/src/optimizer/query_graph.c
+index f0a6a637e..1f6906fa7 100644
+--- a/src/optimizer/query_graph.c
++++ b/src/optimizer/query_graph.c
+@@ -6434,7 +6434,7 @@ qo_get_attr_class_stats (QO_ENV * env, QO_SEGMENT * seg, QO_ATTR_INFO * attr_inf
+ 	}
+     }
+ 
+-  if (!has_histogram)
++  if (false && !has_histogram)
+     {
+       /* no class has a histogram of the column: priced by the NDV of all the classes, as before */
+       free_and_init (class_stats);

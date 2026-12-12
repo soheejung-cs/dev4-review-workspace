@@ -1,0 +1,30 @@
+{
+ "name": "PR#9193 (CBRD-28746) B-5 qo_expr_selectivity () over a column of a class hierarchy (SELECT ... FROM ALL c): the term is priced once per class with that class's histogram, NULL fraction and NDV (QO_ATTR_INFO.class_stats) and the selectivities are weighed by the rows of each class -- SUM (rows_i * sel_i) / SUM (rows_i) (qo_class_weighed_selectivity ()). One class = develop value; two classes with the skew in one (cbrd_28311 scenario 4 numbers); the PR body B-5 example (6/550: the child's one-row floor); a class without a histogram by its own NDV (or the column's when it has none); no row in any class = plain mean, a class without rows weighs nothing; per-class NULL correction and IS NULL; join hierarchy x table, hierarchy x hierarchy (every pair), two columns of one hierarchy (same class only); annotations and NDV restored",
+ "requires": [
+  "qo_class_weighed_selectivity"
+ ],
+ "file": "src/optimizer/query_planner.c",
+ "mode": "cs",
+ "seams": [],
+ "test": "test.cpp",
+ "watch": [
+  "src/optimizer/query_graph.h",
+  "src/optimizer/query_graph.c",
+  "src/optimizer/query_planner.h",
+  "src/optimizer/optimizer.h",
+  "src/optimizer/histogram/histogram_cl.hpp"
+ ],
+ "fakes": "진짜: query_planner.c(TU: qo_expr_selectivity·qo_expr_selectivity_internal·qo_class_weighed_selectivity·qo_class_rows·qo_equal_selectivity·qo_index_cardinality·qo_or/not_selectivity·qo_classify·qo_strip_value_preserving_cast, IS NULL·NULL 보정 본문). 가짜(다른 TU): lookup_node ()·lookup_seg ()(query_graph.c) = 장면이 spec_id·열 이름으로 등록한 노드·세그먼트, 그 밖은 NULL(진짜가 바깥 범위 이름에 주는 값). pt_get_end_path_node () = 진짜 본문(PT_DOT_ arg2 따라감). histogram_get_equal_selectivity () = 이름에 히스토그램이 없으면 실패, 있으면 장면이 그 히스토그램·상수에 준 값(진짜처럼 non-NULL 조건부 — 호출자가 1-nf 를 곱한다; 진짜는 HST2 blob 을 읽는다, B-5 장면의 1/total_rows 는 진짜의 '본 적 없는 값' 하한). histogram_get_join_selectivity () = 두 이름 모두 히스토그램이 있어야 성공, 장면의 쌍 값. 탐침마다 그때 이름에 달린 히스토그램·NULL 비율을 기록. 구조체: calloc 한 QO_ENV(has_class_stats)·QO_NODE(QO_CLASS_INFO 항목 self_allocated CLASS_STATS 의 heap_num_objects 만)·QO_SEGMENT(QO_ATTR_INFO: ndv·is_indexed false·class_stats)·PT_NODE(PT_EXPR·PT_NAME·PT_VALUE INTEGER — data.i 는 가짜만 읽는다).",
+ "note": "2026-12-12 unitseam(.50, 측정 중이라 taskset -c 16-31 nice 19): head ff95ea965 9/9(단언 40), stub 호출 0. base e6d2c2975·develop d0cfb4d37 은 class_stats·qo_class_weighed_selectivity 가 없어 컴파일되지 않는다(requires 로 '적용 안 됨'). 단일 클래스가 develop 과 같다는 것은 이웃 suite query_graph.attr_class_stats 가 세 리비전에서 보인다. 변이(head 기준, 이 디렉터리 mut_*.diff): mut_ignore_rows(가중치 1 = 단순 평균) -> 단일 클래스 외 8건 FAIL, mut_same_node_cross(한 노드의 두 열도 클래스 쌍으로) -> 'two columns of one hierarchy' 만 FAIL, mut_hierarchy_ndv(클래스 NDV 로 안 바꿈) -> 'own NDV' 만 FAIL. 머지 뒤 requires 그대로 두어도 된다(새 함수).",
+ "origin": {
+  "pr": 9193,
+  "jira": "CBRD-28746",
+  "finding": "(구현 단위 테스트) B-5 를 '계층이면 히스토그램 끔' 에서 '클래스별 히스토그램 선택도의 행 수 가중 합' 으로 바꾼 커밋 — shell TC cbrd_28311 scenario 4 실패(CI 런 48770561481)의 대응, 사용자 결정 2026-12-12 (b)",
+  "comment": null,
+  "date": "2026-12-12",
+  "reviewed_head": "ff95ea965",
+  "base": "e6d2c2975",
+  "artifact": null,
+  "result": "head ff95ea965: 9/9 PASS(40 assertions), stub 0. base/develop: 적용 안 됨(새 함수·새 멤버)."
+ }
+}

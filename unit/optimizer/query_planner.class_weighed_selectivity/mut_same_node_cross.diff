@@ -1,0 +1,13 @@
+diff --git a/src/optimizer/query_planner.c b/src/optimizer/query_planner.c
+index 75322e9d1..177b47034 100644
+--- a/src/optimizer/query_planner.c
++++ b/src/optimizer/query_planner.c
+@@ -16902,7 +16902,7 @@ qo_class_weighed_selectivity (QO_ENV * env, PT_NODE * node, double *selectivity)
+ 	{
+ 	  for (k = 0; k < n_names; k++)
+ 	    {
+-	      class_stats = &infos[k]->class_stats[(k == 1 && two_nodes) ? j : i];
++	      class_stats = &infos[k]->class_stats[(k == 1) ? j : i];
+ 	      names[k]->info.name.histogram = class_stats->histogram;
+ 	      names[k]->info.name.null_frequency = class_stats->null_frequency;
+ 	      /* an NDV the class's statistics do not have: the column's, as without a histogram */
