@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 3단계 memoize·서브쿼리 캐시의 컨텍스트 — 실행 컨텍스트의 자식(\"memoize\"·\"sq_cache\")에 항목을 두고 clear/destroy 가 지움, 실행 컨텍스트가 먼저 가면 콜백이 비우고 잊음(뒤의 다른 스레드 clear 는 컨텍스트를 안 건드림), 실행 컨텍스트 없는 스레드(병렬 워커)는 예전 할당기, trace 크기에 할당기 연결(과 서브쿼리 캐시의 그랜트)을 넣지 않음",
+ "name": "CBRD-28848 3단계 memoize·서브쿼리 캐시의 컨텍스트 — 실행 컨텍스트의 자식(\"memoize\"·\"sq_cache\")에 항목을 두고 clear/destroy 가 지움, 실행 컨텍스트가 먼저 가면 콜백이 비우고 잊음(뒤의 다른 스레드 clear 는 컨텍스트를 안 건드림), 실행 컨텍스트 없는 스레드(병렬 워커)는 예전 할당기, trace 크기에 할당기 연결(과 서브쿼리 캐시의 그랜트)을 넣지 않음, memoize trace 크기 = develop 식(M5)",
  "file": "src/base/memory_context.c",
  "mode": "server",
  "seams": [
@@ -32,7 +32,9 @@
   "finding": "3단계 계획 Q5-a(memoize·서브쿼리 캐시를 실행 컨텍스트 자식으로) — 계획의 '없으면 base' 대신 실행 컨텍스트 없는 스레드는 예전 할당기(병렬 aptr job 의 저장소를 메인이 작업 뒤에 읽고 지움)",
   "date": "2026-12-12",
   "verified": [
-   "f0b900905 release 6/6 PASS, debug 6/6 PASS"
+   "f0b900905 release·debug 6/6 (M1~M4, C1·C2)",
+   "24c15a26f release·debug 7/7 (M5 추가 — memoize trace 크기 = develop 식)",
+   "fe29238bc M5 FAIL: 416 대 develop 360(2단계 그랜트·trace 플래그 +56B) — 24c15a26f 가 고침"
   ]
  }
 }

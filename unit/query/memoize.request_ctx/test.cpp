@@ -11,6 +11,9 @@
  *       keys from the fixed allocator as before
  *   M4  [contract] the trace's size: a storage with a context and one without, holding the same entries, have the
  *       same size (the allocator's link is left out)
+ *   M5  [contract] the trace's size is develop's formula: an empty storage, with a context or without, reports the size
+ *       of develop's members (a mirror of develop's declaration) and its table's buckets -- the grant, the trace flag
+ *       and the context link (phases 2 and 3) left out
  *   C1  [contract] the subquery cache's size: its starting size leaves the grant and the link out -- the size of the
  *       cache's own fields, as before they existed (48 bytes: a mirror of the structure without them)
  *   C2  [contract] a subquery cache under an execution context: a child context; sq_cache_destroy () deletes it; the
@@ -300,6 +303,73 @@ TEST_CASE ("M4 the trace's size does not count the allocator's link", "[contract
   zero_node (&b);
   a.memoize_storage = with;
   b.memoize_storage = without;
+  clear_memoize_storage (entry_p (), &a);
+  clear_memoize_storage (entry_p (), &b);
+  memctx_delete (&exec);
+  tl_state.query = nullptr;
+  memctx_thread_trim (&tl_state);
+  CHECK (g_check_failed == 0);
+}
+
+/* memoize::storage's members as develop (d0cfb4d37, before CBRD-28848) declared them, in their order: the size the trace
+ * showed there is m_key_sz + m_value_sz + m_hash_sz + bucket_count x sizeof (void *) + sizeof (this) */
+struct develop_storage_layout
+{
+  size_t hit;
+  size_t miss;
+  struct timeval m_elapsed_time;
+  const size_t m_max_storage_size;
+  const int m_key_cnt;
+  const int m_value_cnt;
+  const bool m_match_only;
+  memoize::value m_matched;
+  THREAD_ENTRY *m_thread_p;
+  VAL_LIST *m_val_list;
+  memoize::fixed_allocator<memoize::key> m_key_fixed_allocator;
+  size_t m_key_sz;
+  size_t m_value_sz;
+  size_t m_hash_sz;
+  memoize::key *m_last_key;
+  std::vector<DB_VALUE *> m_keyptr_src;
+  std::vector<const TP_DOMAIN *> m_key_domains;
+  std::unordered_multimap<memoize::key *, memoize::value *, memoize::key::hash, memoize::key::equal> m_key_value_map;
+  std::vector<memoize::value *> m_current_value_list;
+  bool disabled;
+  bool insert_stopped;
+  bool has_range;
+  bool key_changed;
+  bool current_key_joined;
+  DB_VALUE *m_null_ends;
+  bool m_null_ended;
+  TSC_TICKS m_start_tick;
+};
+
+TEST_CASE ("M5 the trace's size of a storage is develop's formula", "[contract]")
+{
+  backend ();
+  /* the table as the storage makes it (no bucket hint): its bucket count before any entry */
+  std::vector<const TP_DOMAIN *> no_domains;
+  std::unordered_multimap<memoize::key *, memoize::value *, memoize::key::hash, memoize::key::equal>
+  probe (0, memoize::key::hash (), memoize::key::equal {&no_domains});
+  const size_t develop_size = sizeof (develop_storage_layout) + probe.bucket_count () * sizeof (void *);
+
+  /* with no context, and with one: the grant, the trace flag and the context link are not the cache's */
+  memoize::storage *plain = make_storage (nullptr);
+  CHECK (plain->get_current_size () == develop_size);
+  MEMCTX exec;
+  REQUIRE (memctx_init_lazy (&exec, "qexec_execute_query", MEMCTX_GENERAL, nullptr) == NO_ERROR);
+  tl_state.query = &exec;
+  memoize::storage *with = make_storage (&exec);
+  CHECK (with->get_current_size () == develop_size);
+  /* the storage object is larger than develop's by exactly those members */
+  CHECK (sizeof (memoize::storage) > sizeof (develop_storage_layout));
+  CHECK ((sizeof (memoize::storage) - sizeof (develop_storage_layout)) % sizeof (void *) == 0);
+
+  XASL_NODE a, b;
+  zero_node (&a);
+  zero_node (&b);
+  a.memoize_storage = plain;
+  b.memoize_storage = with;
   clear_memoize_storage (entry_p (), &a);
   clear_memoize_storage (entry_p (), &b);
   memctx_delete (&exec);
