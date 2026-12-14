@@ -159,8 +159,7 @@ make_storage (MEMCTX *parent)
   REQUIRE (s != nullptr);
   s = new (s) memoize::storage (entry_p (), (size_t) 2 * 1024 * 1024, 0, 0, nullptr, true);
   std::vector<DB_VALUE *> keys;
-  std::vector<const TP_DOMAIN *> domains;
-  s->init (keys, domains);
+  s->init (keys);
   if (parent != nullptr)
     {
       s->attach_context (entry_p (), parent);
@@ -331,7 +330,6 @@ struct develop_storage_layout
   size_t m_hash_sz;
   memoize::key *m_last_key;
   std::vector<DB_VALUE *> m_keyptr_src;
-  std::vector<const TP_DOMAIN *> m_key_domains;
   std::unordered_multimap<memoize::key *, memoize::value *, memoize::key::hash, memoize::key::equal> m_key_value_map;
   std::vector<memoize::value *> m_current_value_list;
   bool disabled;
@@ -348,9 +346,8 @@ TEST_CASE ("M5 the trace's size of a storage is develop's formula", "[contract]"
 {
   backend ();
   /* the table as the storage makes it (no bucket hint): its bucket count before any entry */
-  std::vector<const TP_DOMAIN *> no_domains;
   std::unordered_multimap<memoize::key *, memoize::value *, memoize::key::hash, memoize::key::equal>
-  probe (0, memoize::key::hash (), memoize::key::equal {&no_domains});
+  probe (0, memoize::key::hash (), memoize::key::equal ());
   const size_t develop_size = sizeof (develop_storage_layout) + probe.bucket_count () * sizeof (void *);
 
   /* with no context, and with one: the grant, the trace flag and the context link are not the cache's */

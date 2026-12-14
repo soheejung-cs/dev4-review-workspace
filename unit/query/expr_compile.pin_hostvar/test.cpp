@@ -36,6 +36,27 @@
 #include <cstdlib>
 #include <cstring>
 
+/* CBRD-28848: the compile and the prepare switch the thread to its base memory context around their allocations
+ * (memctx_switch_to_base ()).  The fake thread has no context, so the switch only swaps a pointer of this fake
+ * state.  A tree without memory_context.h (before CBRD-28848) makes no such call. */
+#if __has_include ("memory_context.h")
+#include "memory_context.h"
+static MEMCTX_THREAD g_memctx_thread;
+
+MEMCTX_THREAD *
+memctx_get_thread_state (cubthread::entry *)
+{
+  return &g_memctx_thread;
+}
+
+MEMCTX *
+memctx_switch (cubthread::entry *, MEMCTX * ctx)
+{
+  return memctx_thread_switch (&g_memctx_thread, ctx);
+}
+#endif
+
+
 /* ---------------------------------------------------------------- hooks.cpp (appended to expr_compile.c) */
 
 bool unitseam_pin_safe (DB_TYPE to, DB_TYPE from);
