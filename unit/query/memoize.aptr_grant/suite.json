@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 2단계 결함(CTP sql debug cubridsus-1502, 코어 query_executor.c:28435) — 병렬 aptr job 의 memoize 그랜트: 워커가 블록을 돌며 만든 저장소의 그랜트·예약은 워커의 것인데 qexec_clear_xasl_for_parallel_aptr 가 저장소를 메인에 남겨 메인의 clear_memoize_storage 가 놓았다(메인 −816, 워커 +816). 수정 후: 워커의 aptr clear 가 그랜트를 놓고(release_memoize_grant) 저장소는 trace 용으로 남김 — 두 스레드 합 0, 카운터 제자리, debug 검사 0",
+ "name": "CBRD-28848 2단계 결함(CTP sql debug cubridsus-1502, 코어 query_executor.c:28435) — 병렬 aptr job 의 memoize 그랜트: 워커가 블록을 돌며 만든 저장소의 그랜트·예약은 워커의 것인데 qexec_clear_xasl_for_parallel_aptr 가 저장소를 메인에 남겨 메인의 clear_memoize_storage 가 놓았다(메인 −816, 워커 +816). 수정 후: 워커의 aptr clear 가 그랜트를 놓고(release_memoize_grant) 저장소는 trace 용으로 남김 — 두 스레드 합 0, 카운터 제자리, debug 검사 0 · PR#9229 리뷰 대응(2026-12-15, G11-01): A3 워커가 인라인으로 돌린 '자기 실행기를 가진 aptr'(XASL_SUCCESS)도 워커의 부분 정리가 들어가 그랜트를 워커에서 놓는다, A4 초기 상태인 그런 aptr(다른 스레드의 작업)은 건드리지 않는다",
  "file": "src/base/memory_context.c",
  "mode": "server",
  "seams": [
@@ -24,7 +24,7 @@
   "src/query/parallel/px_query_execute/px_query_task.cpp"
  ],
  "fakes": "memctx_get_thread_state(thread_local), memctx_check_failed(횟수), memctx_debug_log_bypass, memctx_server_work_mem_limit(64GiB), 그리고 clear 가 세 TU 밖에서 부르는 xcache_uses_clones(false)·hjoin_rtf_free_list·hjoin_px_exchange_destroy(무동작)·db_change_private_heap(0)·cubthread::get_entry(넘기기만). 실코드: memory_context.c(TU), query_executor.c(qexec_clear_xasl_for_parallel_aptr), memoize.cpp(memoize::storage, clear_memoize_storage, release_memoize_grant). XASL 노드는 type(SCAN_PROC)·memoize_storage 말고 0.",
- "note": "실행: python3 -m tools.harness.unitseam run --rev <rev> --file src/base/memory_context.c --mode server --test unit/query/memoize.aptr_grant/test.cpp --seam memctx_get_thread_state,memctx_check_failed,memctx_debug_log_bypass,memctx_server_work_mem_limit --appendix unit/query/memoize.aptr_grant/hooks.cpp --extra src/query/query_executor.c,src/query/memoize.cpp. 수정 전 c277b9236: A1 FAIL(worker_reserved 816, main −816 — 코어와 같은 값), A2 PASS. 수정 bb0cd0369: release·debug 2/2 PASS. 변이 mut_no_worker_release(워커 clear 의 release_memoize_grant 삭제, debug): A1 FAIL + 해제 자리의 debug 검사 2건(그랜트 주인 아님·예약보다 많은 해제).",
+ "note": "실행: python3 -m tools.harness.unitseam run --rev <rev> --file src/base/memory_context.c --mode server --test unit/query/memoize.aptr_grant/test.cpp --seam memctx_get_thread_state,memctx_check_failed,memctx_debug_log_bypass,memctx_server_work_mem_limit --appendix unit/query/memoize.aptr_grant/hooks.cpp --extra src/query/query_executor.c,src/query/memoize.cpp. 수정 전 c277b9236: A1 FAIL(worker_reserved 816, main −816 — 코어와 같은 값), A2 PASS. 수정 bb0cd0369: release·debug 2/2 PASS. 변이 mut_no_worker_release(워커 clear 의 release_memoize_grant 삭제, debug): A1 FAIL + 해제 자리의 debug 검사 2건(그랜트 주인 아님·예약보다 많은 해제). A3: 09b45889b 에서 FAIL(워커 +816, 메인 −816, 그랜트 held 유지), 수정 a95984f08 PASS. A4 는 전후 PASS(건너뛰는 갈래를 지키는 대조군).",
  "origin": {
   "jira": "CBRD-28848",
   "finding": "CTP sql debug(goto-c277b9236) 코어 /data/core/core.transaction.2127495.sohee.1797034526 — 요청 스레드 2개 reserved −816, 병렬 쿼리 워커 +1632",
@@ -32,7 +32,11 @@
   "verified": [
    "c277b9236(수정 전) A1 FAIL(816 / −816)",
    "bb0cd0369 release·debug A1·A2 PASS",
-   "mut_no_worker_release(debug) A1 FAIL, memctx_check_failed 2건"
-  ]
+   "mut_no_worker_release(debug) A1 FAIL, memctx_check_failed 2건",
+   "09b45889b release: A1·A2·A4 PASS, A3 FAIL(816 / −816)",
+   "69292dd95(수정 a95984f08 포함) release 4/4 PASS",
+   "69292dd95 debug 빌드 트리 플래그: 4/4 PASS"
+  ],
+  "review": "PR#9229 자기 리뷰 G11-01"
  }
 }

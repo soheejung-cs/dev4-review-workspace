@@ -11,6 +11,14 @@
  *      first): both threads' reservation sums back to 0, the counter plus both deltas back to its start, the storage
  *      gone, no debug check failed
  *   A2 [contract] the job on the main thread itself (is_on_root_thread): the same clears on one thread balance
+ *   A3 [contract] (PR#9229 review, G11-01) a block with an executor of its own that the job's worker ran inline -- the
+ *      job's block has one aptr only, so it has no executor and runs that aptr itself; the aptr has two aptrs of its
+ *      own and so an executor -- ended as XASL_SUCCESS: the worker's clear of the job goes into it (nobody else
+ *      clears what the worker allocated under it), and the grant its scan took goes back on the worker.  Before the
+ *      fix the clear skipped every aptr with an executor: the worker kept +816 and the main thread released -816.
+ *   A4 [contract] a block with an executor still in its initial status (cleared by the thread that ran it as a job,
+ *      not run, or running elsewhere) is left alone as before: a grant another thread holds under it is not touched
+ *      by this thread's clear, and no check fails
  *
  * Real code: memory_context.c (TU), query_executor.c (extra: qexec_clear_xasl_for_parallel_aptr ()), memoize.cpp
  * (extra: memoize::storage, clear_memoize_storage (), release_memoize_grant () where it exists).  Faked:
@@ -29,6 +37,7 @@
 #include "xasl.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -186,4 +195,105 @@ TEST_CASE ("A2 the job on the main thread balances on it", "[contract]")
   memctx_thread_trim (&tl_state);
   CHECK (memctx_hook_server_reserved_raw () == raw0);
   CHECK (g_check_failed.load () == checks0);
+}
+
+/* an executor's address for a node: the partial clear only tests the pointer */
+static parallel_query_execute::query_executor *
+some_executor ()
+{
+  return reinterpret_cast<parallel_query_execute::query_executor *> ((uintptr_t) 0x1000);
+}
+
+TEST_CASE ("A3 a block with an executor the worker ran inline is cleared by the worker", "[contract]")
+{
+  memset (g_entry_bytes, 0, sizeof (g_entry_bytes));
+  memctx_thread_trim (&tl_state);
+  const INT64 raw0 = memctx_hook_server_reserved_raw ();
+  const int checks0 = g_check_failed.load ();
+  XASL_NODE job, inner;
+  int64_t worker_reserved = -1, worker_delta = -1;
+  bool held_after_worker = true;
+
+  zero_node (&job);
+  zero_node (&inner);
+  job.aptr_list = &inner;
+  inner.px_executor = some_executor ();
+  /* the job's worker: runs the job's block, and the block's only aptr inline (qexec_execute_mainblock () ends it as
+   * XASL_SUCCESS); the aptr's scan makes the storage.  Then the worker clears the job. */
+  std::thread worker ([&] ()
+  {
+    inner.memoize_storage = make_storage (entry_of (1));
+    inner.status = XASL_SUCCESS;
+    (void) qexec_clear_xasl_for_parallel_aptr (entry_of (1), &job, true);
+    held_after_worker = inner.memoize_storage != nullptr && inner.memoize_storage->mem_grant.held;
+    worker_reserved = tl_state.reserved;
+    worker_delta = tl_state.delta_reserved;
+    memctx_thread_trim (&tl_state);
+  });
+  worker.join ();
+  REQUIRE (inner.memoize_storage != nullptr);	/* the storage stays for the main thread's trace, as the job's own */
+  CHECK (!held_after_worker);	/* before the fix: still held, the main thread's to release */
+  CHECK (IS_XASL_INITIAL_STATUS (inner.status));	/* cleared: a second clear of the job skips it */
+
+  clear_memoize_storage (entry_of (0), &inner);
+  CHECK (inner.memoize_storage == nullptr);
+  CHECK (worker_reserved == 0);	/* before the fix: +816 */
+  CHECK (tl_state.reserved == 0);	/* before the fix: -816 */
+  CHECK (worker_delta + tl_state.delta_reserved == 0);
+  memctx_thread_trim (&tl_state);
+  CHECK (memctx_hook_server_reserved_raw () == raw0);
+  CHECK (g_check_failed.load () == checks0);
+  tl_state.reserved = 0;
+}
+
+TEST_CASE ("A4 a block with an executor in its initial status is left to the thread that runs it", "[contract]")
+{
+  memset (g_entry_bytes, 0, sizeof (g_entry_bytes));
+  memctx_thread_trim (&tl_state);
+  const INT64 raw0 = memctx_hook_server_reserved_raw ();
+  const int checks0 = g_check_failed.load ();
+  XASL_NODE job, inner;
+  std::atomic<int> step {0};
+  int64_t other_reserved = -1;
+
+  zero_node (&job);
+  zero_node (&inner);
+  job.aptr_list = &inner;
+  inner.px_executor = some_executor ();
+  inner.status = XASL_INITIALIZED;
+  /* another thread runs the block as a job of its own: its scan took the grant, the job has not ended */
+  std::thread other ([&] ()
+  {
+    inner.memoize_storage = make_storage (entry_of (1));
+    step = 1;
+    while (step.load () != 2)
+      {
+	std::this_thread::sleep_for (std::chrono::milliseconds (1));
+      }
+    /* its own clear, at the job's end */
+    (void) qexec_clear_xasl_for_parallel_aptr (entry_of (1), &inner, true);
+    other_reserved = tl_state.reserved;
+    memctx_thread_trim (&tl_state);
+  });
+  while (step.load () != 1)
+    {
+      std::this_thread::sleep_for (std::chrono::milliseconds (1));
+    }
+  /* this thread clears the block that holds it (an error here ended the parent early) */
+  (void) qexec_clear_xasl_for_parallel_aptr (entry_of (0), &job, true);
+  CHECK (inner.memoize_storage != nullptr);
+  CHECK (inner.memoize_storage->mem_grant.held);	/* the other thread's, untouched */
+  CHECK (tl_state.reserved == 0);
+  CHECK (g_check_failed.load () == checks0);
+  step = 2;
+  other.join ();
+  CHECK (other_reserved == 0);
+
+  clear_memoize_storage (entry_of (0), &inner);
+  CHECK (inner.memoize_storage == nullptr);
+  CHECK (tl_state.reserved == 0);
+  memctx_thread_trim (&tl_state);
+  CHECK (memctx_hook_server_reserved_raw () == raw0);
+  CHECK (g_check_failed.load () == checks0);
+  tl_state.reserved = 0;
 }

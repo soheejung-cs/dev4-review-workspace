@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 1단계 결함 D2(TLA+ lifetime_plan_leak) — 컨텍스트를 가진 page batch plan 의 free 는 컨텍스트 소유가 아닌 배열(bypass 초과로 eb_plan_alloc 이 private 힙에 둔 것, eb_grow 의 db_private_realloc 이 임계를 넘겨 옮긴 것)을 모두 놓는다; 모두 컨텍스트 것이면 private 힙을 건드리지 않음",
+ "name": "CBRD-28848 1단계 결함 D2(TLA+ lifetime_plan_leak) — 컨텍스트를 가진 page batch plan 의 free 는 컨텍스트 소유가 아닌 배열(bypass 초과로 eb_plan_alloc 이 private 힙에 둔 것, eb_grow 의 db_private_realloc 이 임계를 넘겨 옮긴 것)을 모두 놓는다; 모두 컨텍스트 것이면 private 힙을 건드리지 않음 · PR#9229 리뷰 대응(2026-12-15): P3 plan 컨텍스트가 거절해(주소 범위 고갈) 스레드의 current 컨텍스트에서 받은 배열도 free 가 그 컨텍스트로 돌려준다, P4 arena 컨텍스트에 블록이 없으면 줄을 obstack 에서 받는다(오류 아님)",
  "file": "src/query/expr_batch.c",
  "mode": "sa",
  "seams": [],
@@ -19,8 +19,8 @@
   "src/base/memory_alloc.c",
   "src/base/memory_context.h"
  ],
- "fakes": "lea 힙(hl_lea_alloc/realloc/free 를 malloc 위에 — 살아 있는 블록 집합을 센다: 검사 대상), db_is_utility_thread(false), db_on_server(1), private_heap_id=1. 그 밖은 실코드: expr_batch.c(대상 TU — hooks.cpp 가 plan 컨텍스트·plan 을 만들고 eb_plan_alloc/eb_grow 로 배열을 채우고 expr_batch_plan_free 를 부른다), memory_context.c, memory_alloc.c(SA db_private_* 라우팅·realloc 이사). 범위 64MiB·캐시 256KiB·bypass 64KiB(파라미터 최소) — 작은 배열로 임계를 넘긴다.",
- "note": "수정 전(3ca889a4b)에는 P1 FAIL — free 뒤 private 힙에 13개가 남음(vecs 와 12개 배열; reprs[0] 둘은 기존 갈래가 놓음). P2 는 전후 모두 PASS(컨텍스트 것만이면 힙 무관).",
+ "fakes": "lea 힙(hl_lea_alloc/realloc/free 를 malloc 위에 — 살아 있는 블록 집합을 센다: 검사 대상), db_is_utility_thread(false), db_on_server(1), private_heap_id=1. 그 밖은 실코드: expr_batch.c(대상 TU — hooks.cpp 가 plan 컨텍스트·plan 을 만들고 eb_plan_alloc/eb_grow 로 배열을 채우고 expr_batch_plan_free 를 부른다), memory_context.c, memory_alloc.c(SA db_private_* 라우팅·realloc 이사). 범위 64MiB·캐시 256KiB·bypass 64KiB(파라미터 최소) — 작은 배열로 임계를 넘긴다. P3·P4 추가분: obstack 힙(hl_register_ostk_heap/hl_ostk_alloc/hl_unregister_ostk_heap 을 malloc 위에 — 살아 있는 힙 수를 센다), er_set(횟수). 요청 컨텍스트는 루트 GENERAL 컨텍스트를 memctx_Sa_thread.current 로 세워 흉내 낸다(SA db_private_alloc 은 current 에서 먼저 받는다). 범위 고갈은 hog 컨텍스트로 32KiB 청크를 NULL 까지 받아 만든다. 슬롯은 처음 쓴 kind 를 유지하므로(memctx_global_get) setup 이 ROW run 3개를 미리 만들어 둔다 — 그러지 않으면 P3 뒤의 P4 가 arena 의 첫 블록부터 못 받는다.",
+ "note": "수정 전(3ca889a4b)에는 P1 FAIL — free 뒤 private 힙에 13개가 남음(vecs 와 12개 배열; reprs[0] 둘은 기존 갈래가 놓음). P2 는 전후 모두 PASS(컨텍스트 것만이면 힙 무관). P3: 09b45889b 에서 FAIL(reused 0/14 — 요청 컨텍스트의 배열이 free 뒤에도 안 돌아옴), 수정 6d32c443d PASS. P4: 09b45889b 에서 FAIL(line NULL + er_set 1회), 수정 뒤 PASS.",
  "origin": {
   "jira": "CBRD-28848",
   "finding": "TLA+ 모델 D2 — 1 MiB(bypass) 초과 page batch plan 배열이 놓이지 않음",
@@ -28,7 +28,11 @@
   "date": "2026-12-12",
   "verified": [
    "c6dd9eab9 release·debug 빌드 트리 플래그: P1·P2 2/2 PASS",
-   "3ca889a4b(수정 전) release·debug: P1 FAIL(남은 힙 블록 13), P2 PASS"
-  ]
+   "3ca889a4b(수정 전) release·debug: P1 FAIL(남은 힙 블록 13), P2 PASS",
+   "09b45889b(PR#9229 리뷰 시점) release: P1·P2 PASS, P3·P4 FAIL",
+   "69292dd95(리뷰 대응, 수정 6d32c443d 포함) release: P1~P4 4/4 PASS",
+   "69292dd95 debug 빌드 트리 플래그: P1~P4 4/4 PASS"
+  ],
+  "review": "PR#9229 코멘트 4924474666, 자기 리뷰 G5-01·G5-03·G6-01"
  }
 }

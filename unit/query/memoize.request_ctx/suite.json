@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 3단계 memoize·서브쿼리 캐시의 컨텍스트 — 실행 컨텍스트의 자식(\"memoize\"·\"sq_cache\")에 항목을 두고 clear/destroy 가 지움, 실행 컨텍스트가 먼저 가면 콜백이 비우고 잊음(뒤의 다른 스레드 clear 는 컨텍스트를 안 건드림), 실행 컨텍스트 없는 스레드(병렬 워커)는 예전 할당기, trace 크기에 할당기 연결(과 서브쿼리 캐시의 그랜트)을 넣지 않음, memoize trace 크기 = develop 식(M5)",
+ "name": "CBRD-28848 3단계 memoize·서브쿼리 캐시의 컨텍스트 — 실행 컨텍스트의 자식(\"memoize\"·\"sq_cache\")에 항목을 두고 clear/destroy 가 지움, 실행 컨텍스트가 먼저 가면 콜백이 비우고 잊음(뒤의 다른 스레드 clear 는 컨텍스트를 안 건드림), 실행 컨텍스트 없는 스레드(병렬 워커)는 예전 할당기, trace 크기에 할당기 연결(과 서브쿼리 캐시의 그랜트)을 넣지 않음, memoize trace 크기 = develop 식(M5) · PR#9229 리뷰 대응(2026-12-15): M6 컨텍스트가 바닥난 저장소의 섞인 출처(컨텍스트·fixed allocator·malloc)를 주소로 갈라 해제, M7 컨텍스트가 다른 스레드에 살아 있는 저장소를 지우면 그 스레드가 컨텍스트 delete 때 저장소를 파괴",
  "file": "src/base/memory_context.c",
  "mode": "server",
  "seams": [
@@ -13,7 +13,11 @@
  "extra": [
   "src/query/memoize.cpp",
   "src/query/subquery_cache.c",
-  "src/base/memory_hash.c"
+  "src/base/memory_hash.c",
+  "src/object/object_primitive.c",
+  "src/compat/db_macro.c",
+  "src/object/object_domain.c",
+  "src/query/domain_rules.c"
  ],
  "requires": [
   "memctx_init_lazy",
@@ -26,7 +30,7 @@
   "src/query/subquery_cache.h",
   "src/base/memory_context.h"
  ],
- "fakes": "memctx_get_thread_state(thread_local), memctx_check_failed(횟수), memctx_debug_log_bypass, memctx_server_work_mem_limit(64GiB), db_change_private_heap(힙 없음, heap 0 창 수를 셈), cubthread::get_entry(넘기기만), mht 의 고정 힙(db_create_fixed_heap/db_fixed_alloc/db_fixed_free/db_destroy_fixed_heap = malloc), prm_Def(max_subquery_cache_size 2MB, er_log_debug no). 저장소는 키 열 없는 match-only(값 복제 없음 — 기본 타입 코드 안 탐), 서브쿼리 캐시는 항목 없음.",
+ "fakes": "memctx_get_thread_state(thread_local), memctx_check_failed(횟수), memctx_debug_log_bypass, memctx_server_work_mem_limit(64GiB), db_change_private_heap(힙 없음, heap 0 창 수를 셈), cubthread::get_entry(넘기기만), mht 의 고정 힙(db_create_fixed_heap/db_fixed_alloc/db_fixed_free/db_destroy_fixed_heap = malloc), prm_Def(max_subquery_cache_size 2MB, er_log_debug no). 저장소는 키 열 없는 match-only(값 복제 없음 — 기본 타입 코드 안 탐), 서브쿼리 캐시는 항목 없음. M6 만 키 열 1개·값 열 1개(둘 다 INTEGER — 복사·해시·동일성 판정이 할당하지 않는다)라 object_primitive.c·db_macro.c·object_domain.c·domain_rules.c 를 extra 로 더했다. M6 은 범위를 GENERAL run 으로 다 쓰므로 파일 끝에 둔다. M7 은 release 플래그에서만(debug 는 release_context 의 assert 에서 멈춘다) — 소멸자가 돌았는지는 heap 0 창 수(db_change_private_heap 가짜)로 본다.",
  "origin": {
   "jira": "CBRD-28848",
   "finding": "3단계 계획 Q5-a(memoize·서브쿼리 캐시를 실행 컨텍스트 자식으로) — 계획의 '없으면 base' 대신 실행 컨텍스트 없는 스레드는 예전 할당기(병렬 aptr job 의 저장소를 메인이 작업 뒤에 읽고 지움)",
@@ -34,7 +38,12 @@
   "verified": [
    "f0b900905 release·debug 6/6 (M1~M4, C1·C2)",
    "24c15a26f release·debug 7/7 (M5 추가 — memoize trace 크기 = develop 식)",
-   "fe29238bc M5 FAIL: 416 대 develop 360(2단계 그랜트·trace 플래그 +56B) — 24c15a26f 가 고침"
-  ]
- }
+   "fe29238bc M5 FAIL: 416 대 develop 360(2단계 그랜트·trace 플래그 +56B) — 24c15a26f 가 고침",
+   "09b45889b release: M1~M6·C1·C2 PASS, M7 FAIL",
+   "69292dd95(수정 a95984f08 포함) release 9/9 PASS",
+   "69292dd95 debug 빌드 트리 플래그: 8/8 PASS(M7 은 release 전용)"
+  ],
+  "review": "PR#9229 코멘트 4924474671, 자기 리뷰 G7-02"
+ },
+ "note": "실행: python3 -m tools.harness.unitseam run --rev <rev> --file src/base/memory_context.c --mode server --test unit/query/memoize.request_ctx/test.cpp --seam memctx_get_thread_state,memctx_check_failed,memctx_debug_log_bypass,memctx_server_work_mem_limit --extra src/query/memoize.cpp,src/query/subquery_cache.c,src/base/memory_hash.c,src/object/object_primitive.c,src/compat/db_macro.c,src/object/object_domain.c,src/query/domain_rules.c. M7: 09b45889b 에서 FAIL(소멸자가 돌지 않음 = 저장소 누수), 수정 a95984f08 PASS. M6 은 전후 모두 PASS(기존 동작을 지키는 케이스 — G7-02)."
 }

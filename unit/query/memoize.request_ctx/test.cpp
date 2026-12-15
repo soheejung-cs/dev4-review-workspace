@@ -14,6 +14,16 @@
  *   M5  [contract] the trace's size is develop's formula: an empty storage, with a context or without, reports the size
  *       of develop's members (a mirror of develop's declaration) and its table's buckets -- the grant, the trace flag
  *       and the context link (phases 2 and 3) left out
+ *   M6  [contract] (PR#9229 review, G7-02) a storage whose context runs out mixes origins: the keys and values put
+ *       before come from the context, those put after from the fixed allocator and malloc (alloc_key (),
+ *       alloc_value ()); every entry is found again, and the clear gives each back by its address -- no chunk
+ *       refused, no check failed, the context gone.  (A free routed the wrong way is a free () of a context's chunk
+ *       or a context free of a malloc'd block: the case dies there.)  Last in the file: it uses the whole range up
+ *       with GENERAL runs, which keep their kind.
+ *   M7  [contract] (PR#9229 review comment 4924474671) a storage whose context is alive on another thread, cleared
+ *       there against the contract (a release build; a debug build stops at the assert): the clearing thread deletes
+ *       no context and destroys nothing, and the storage is destroyed and freed by the context's thread when the
+ *       context goes -- before the fix nobody destroyed it (the object and its table leaked)
  *   C1  [contract] the subquery cache's size: its starting size leaves the grant and the link out -- the size of the
  *       cache's own fields, as before they existed (48 bytes: a mirror of the structure without them)
  *   C2  [contract] a subquery cache under an execution context: a child context; sq_cache_destroy () deletes it; the
@@ -26,6 +36,8 @@
  * memctx_server_work_mem_limit () (64 GiB), db_change_private_heap () (no heap), cubthread::get_entry () (passed
  * along only), the fixed heap of mht (malloc), prm_Def (max_subquery_cache_size 2 MB, er_log_debug no).  Storages are
  * match-only with no key column (no DB_VALUE is copied), so no primitive type code runs; the caches hold no entry.
+ * M6 alone has a key column and a value column, both INTEGER (object_primitive.c, db_macro.c, object_domain.c,
+ * domain_rules.c as extras: the copies, the hash and the identity test of an INTEGER allocate nothing).
  */
 #include "catch.hpp"
 
@@ -130,6 +142,9 @@ boot_params ()
   prm_Def[PRM_ID_MAX_SUBQUERY_CACHE_SIZE].value.v.bi = 2 * 1024 * 1024;
   prm_Def[PRM_ID_ER_LOG_DEBUG].datatype = PRM_BOOLEAN;
   prm_Def[PRM_ID_ER_LOG_DEBUG].value.v.b = false;
+  /* M6: pr_clear_value () of a key's copy reads it */
+  prm_Def[PRM_ID_ORACLE_STYLE_EMPTY_STRING].datatype = PRM_BOOLEAN;
+  prm_Def[PRM_ID_ORACLE_STYLE_EMPTY_STRING].value.v.b = false;
   return true;
 }
 static const bool params_booted = boot_params ();
@@ -466,4 +481,144 @@ TEST_CASE ("C2 a subquery cache's context: deleted by its destroy, or forgotten 
   sq_cache_destroy (entry_p (), c);
   memctx_thread_trim (&tl_state);
   free (c);
+}
+
+#if defined (NDEBUG)
+TEST_CASE ("M7 a storage cleared on another thread than its context's is destroyed by the context's thread", "[contract]")
+{
+  backend ();
+  const int live = tl_state.live_contexts;
+  const uint64_t refused = memctx_foreign_free_count ();
+  MEMCTX exec;
+  REQUIRE (memctx_init_lazy (&exec, "qexec_execute_query", MEMCTX_GENERAL, nullptr) == NO_ERROR);
+  tl_state.query = &exec;
+
+  XASL_NODE node;
+  zero_node (&node);
+  node.memoize_storage = make_storage (&exec);
+  fill (node.memoize_storage, 10);
+  REQUIRE (child_of (&exec, "memoize") != nullptr);
+
+  /* against the contract: another thread clears the storage while its context lives on this one */
+  const int windows = g_heap0_windows;
+  std::thread other ([&node] ()
+  {
+    clear_memoize_storage (entry_p (), &node);
+  });
+  other.join ();
+  CHECK (node.memoize_storage == nullptr);	/* the node forgets it, as before */
+  CHECK (child_of (&exec, "memoize") != nullptr);	/* the other thread deleted no context of this one */
+  CHECK (g_heap0_windows == windows);	/* and did not run the storage's destructor (its heap-0 window) */
+  CHECK (tl_state.live_contexts == live + 2);
+
+  /* the context's thread: the delete of the execution context empties the storage and destroys it */
+  memctx_delete (&exec);
+  tl_state.query = nullptr;
+  CHECK (g_heap0_windows > windows);	/* the destructor ran, here (its window and the way back are both counted);
+					 * before the fix: never (a leak) */
+  CHECK (tl_state.live_contexts == live);
+  CHECK (memctx_foreign_free_count () == refused);
+  CHECK (g_check_failed == 0);
+  memctx_thread_trim (&tl_state);
+}
+#endif /* NDEBUG */
+
+TEST_CASE ("M6 a storage whose context ran out frees each entry where it came from", "[contract]")
+{
+  backend ();
+  const int live = tl_state.live_contexts;
+  const uint64_t refused = memctx_foreign_free_count ();
+  MEMCTX exec;
+  REQUIRE (memctx_init_lazy (&exec, "qexec_execute_query", MEMCTX_GENERAL, nullptr) == NO_ERROR);
+  tl_state.query = &exec;
+
+  /* one INTEGER key column (the outer value) and one INTEGER value column (the inner row) */
+  DB_VALUE key_src, val_slot;
+  db_make_int (&key_src, 0);
+  db_make_int (&val_slot, 0);
+  qproc_db_value_list val_node;
+  memset (&val_node, 0, sizeof (val_node));
+  val_node.val = &val_slot;
+  VAL_LIST val_list;
+  memset (&val_list, 0, sizeof (val_list));
+  val_list.valp = &val_node;
+  val_list.val_cnt = 1;
+
+  memoize::storage *s = (memoize::storage *) malloc (sizeof (memoize::storage));
+  REQUIRE (s != nullptr);
+  s = new (s) memoize::storage (entry_p (), (size_t) 2 * 1024 * 1024, 1, 1, &val_list, false);
+  std::vector<DB_VALUE *> keys { &key_src };
+  s->init (keys);
+  s->attach_context (entry_p (), &exec);
+  MEMCTX *ctx = child_of (&exec, "memoize");
+  REQUIRE (ctx != nullptr);
+  XASL_NODE node;
+  zero_node (&node);
+  node.memoize_storage = s;
+
+  auto put_key = [&] (int k)
+  {
+    db_make_int (&key_src, k);
+    db_make_int (&val_slot, k * 10);
+    (void) s->begin_key ();
+    return s->put ();
+  };
+  auto get_key = [&] (int k)
+  {
+    db_make_int (&key_src, k);
+    db_make_int (&val_slot, -1);
+    s->set_key_changed ();
+    const memoize::result_code rc = s->get ();
+    return (rc == memoize::result_code::SUCCESS) ? db_get_int (&val_slot) : -1;
+  };
+
+  /* the first half: from the context */
+  const int N = 20;
+  for (int k = 0; k < N; k++)
+    {
+      REQUIRE (put_key (k) == memoize::result_code::SUCCESS);
+    }
+  const size_t ctx_bytes = memctx_mem_allocated (ctx, false);
+  CHECK (ctx_bytes > 0);
+
+  /* the range runs out, and the storage's context is filled to its last byte: its next request is refused */
+  MEMCTX *hog = memctx_create (nullptr, "hog", MEMCTX_GENERAL, nullptr);
+  REQUIRE (hog != nullptr);
+  for (int n = 0; memctx_alloc (hog, (size_t) 32 << 10) != nullptr; n++)
+    {
+      REQUIRE (n < 100000);
+    }
+  for (size_t size = 4096; size >= 16; size /= 2)
+    {
+      while (memctx_alloc (ctx, size) != nullptr)
+	{
+	}
+    }
+  REQUIRE (memctx_alloc (ctx, sizeof (memoize::key)) == nullptr);
+  const size_t ctx_full = memctx_mem_allocated (ctx, false);
+
+  /* the second half: the context refuses, the fixed allocator and malloc take over */
+  for (int k = N; k < 2 * N; k++)
+    {
+      REQUIRE (put_key (k) == memoize::result_code::SUCCESS);
+    }
+  CHECK (memctx_mem_allocated (ctx, false) == ctx_full);	/* nothing more came from the context */
+
+  /* every entry answers, whichever origin */
+  for (int k = 0; k < 2 * N; k++)
+    {
+      CHECK (get_key (k) == k * 10);
+    }
+
+  clear_memoize_storage (entry_p (), &node);
+  CHECK (node.memoize_storage == nullptr);
+  CHECK (child_of (&exec, "memoize") == nullptr);
+  CHECK (memctx_foreign_free_count () == refused);
+  CHECK (g_check_failed == 0);
+
+  memctx_delete (hog);
+  memctx_delete (&exec);
+  tl_state.query = nullptr;
+  CHECK (tl_state.live_contexts == live);
+  memctx_thread_trim (&tl_state);
 }
