@@ -4,7 +4,8 @@
  "mode": "sa",
  "seams": [
   "memctx_check_failed",
-  "memctx_debug_log_bypass"
+  "memctx_debug_log_bypass",
+  "memctx_log_refusal"
  ],
  "appendix": "",
  "test": "test.cpp",
@@ -29,7 +30,8 @@
   "verified": [
    "84943134d release·debug: Q1~Q4 4/4 PASS",
    "c6dd9eab9(수정 전) 개별: Q1·Q2·Q3·Q4 FAIL",
-   "RSS(범위 16GiB 로, 프로세스 maxrss): 200000자 꼴(배열 800,000B) 수정 전 1,223,168 kB(컨텍스트 1.34 GB) → 후 9,728 kB(컨텍스트 최대 917,504 B, pending 4.1 MB); 400000자 꼴(1,600,000B) 수정 전 2,103,296 kB → 후 15,360 kB"
+   "RSS(범위 16GiB 로, 프로세스 maxrss): 200000자 꼴(배열 800,000B) 수정 전 1,223,168 kB(컨텍스트 1.34 GB) → 후 9,728 kB(컨텍스트 최대 917,504 B, pending 4.1 MB); 400000자 꼴(1,600,000B) 수정 전 2,103,296 kB → 후 15,360 kB",
+   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release·debug: Q1~Q4 4/4 PASS (memctx_log_refusal seam 추가 — 범위 고갈 로그는 release 에서도 나간다)"
   ]
  }
 }

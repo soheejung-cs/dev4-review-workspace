@@ -76,6 +76,12 @@ memctx_debug_log_bypass (INT64, size_t)
 {
 }
 
+/* the range's refusals go to the error log in every build: not here */
+void
+memctx_log_refusal (INT64, uint32_t, int)
+{
+}
+
 static std::set<void *> g_live;	/* blocks of the private heap not freed yet */
 
 void *
@@ -301,8 +307,13 @@ TEST_CASE ("Q3 a value alone in its run: grows in place, or moves and gives the 
 	  CHECK ((m[0] == 'x' && m[69999] == 'x' && m[70000] == 'y' && m[99999] == 'y'));
 	  /* the old run went back at once: the context holds its first block and the new run only */
 	  CHECK (memctx_mem_allocated (row, false) == base + 3 * MEMCTX_SLOT_SIZE);
-	  CHECK (old->owner == nullptr);
-	  CHECK ((old->kind == MEMCTX_ROW || old->kind == MEMCTX_KIND_NONE));
+	  	  	  /* told by its slot first: a run the range holds may have lost its access (memctx_range_trim ()) and is not
+	   * read; one in the thread's cache still starts a run, and no context holds it */
+	  CHECK ((memctx_ptr_slot (old) & MEMCTX_SLOT_KIND_MASK) == MEMCTX_ROW);
+	  if (memctx_ptr_slot (old) & MEMCTX_SLOT_HEAD)
+	    {
+	      CHECK (old->owner == nullptr);
+	    }
 	  const int before = g_check_failed;
 	  db_private_free (NULL, v);	/* a stray late free of the moved pointer */
 	  CHECK (g_check_failed == before);

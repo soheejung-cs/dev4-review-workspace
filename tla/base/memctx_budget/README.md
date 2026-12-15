@@ -7,6 +7,12 @@
   `hjoin_build_start/end/clear` (query_hash_join.c), `qexec_alloc/free_agg_hash_context`·`qexec_hash_gby_agg_tuple` (query_executor.c),
   `check_hash_list_scan`·`scan_open_list_scan`·`scan_free_hash_list_scan` (scan_manager.c), `new_memoize_storage`·`clear_memoize_storage`·
   `memoize_put` (memoize.cpp), `sq_cache_initialize`·`sq_put`·`sq_cache_destroy` (subquery_cache.c), `xasl_merge_stats` (xasl_iteration.cpp).
+- **2026-12-15 갱신 (PR#9229 리뷰 r4924474625 대응, 엔진 `ab1291e0b` — `54cf293bd` 다음 커밋)**: 그랜트를 **받는 순간 서버 합계에 올린다**.
+  그랜트가 서버 합계에 쥐는 몫은 `memctx_grant_charge ()` = `max (bytes - in_context, reserved)` — 상한(컨텍스트에 든 몫은 블록 집계가 세므로 뺀다) 또는
+  컨텍스트 밖 실사용이 그보다 크면 그것. `Start` 는 스레드 델타를 먼저 반영하고(`memctx_account_flush`) 카운터를 읽어 그랜트를 정한 뒤 같은 걸음에 더한다
+  (`ATOMIC_CAS_64` 한 번 — 사이에 카운터가 바뀌면 다시 정한다). `Grow`·`Shrink`(새 행동, `memctx_grant_shrink`)·`Cover`(새 행동,
+  `memctx_grant_in_context`)는 몫의 변화분만 스레드 합·델타로, 해제는 몫 전체를 되돌린다. 상수 `RESERVE_AT_ACQUIRE = FALSE` 가 PR head `09b45889b`
+  (그랜트는 카운터에 아무것도 올리지 않음)다. 새 성질 `AdmitBound`: 살아 있는 그랜트 합 ≤ L + 지연(Batch−1)×(스레드−1) − 1 + 상한 하나 + 하한×(나머지 수).
 - 실행(dev4 루트, 측정 코어를 피해 `taskset -c 24-27`; 유한 모델의 끝 상태는 교착이 아니므로 `--no-deadlock`):
   ```
   python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/after.cfg      --expect ok        --no-deadlock --workers 4
@@ -18,6 +24,9 @@
   python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/after_aptr_small.cfg  --expect ok        --no-deadlock --workers 4
   python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/before_aptr.cfg       --expect violation --no-deadlock
   python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/before_aptr_exact.cfg --expect violation --no-deadlock
+  python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/after_admit.cfg       --expect ok        --no-deadlock --workers 4
+  python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/before_admit.cfg      --expect violation --no-deadlock
+  python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/after_cover.cfg       --expect ok        --no-deadlock --workers 4
   ```
 
 ## 무엇을 모델로 했나
@@ -40,7 +49,8 @@
 | `Exit` + LEAK_ON_ERROR | 결함 변이: 오류 출구가 release 없이 연산자 상태만 버림(예: `hjoin_build_start` 의 실패 반환 3곳이 `delete bs` 전에 release 를 안 했다면) |
 
 ## 성질
-- `I1_Sum`(계약 I1) — 공유 카운터 + 모든 스레드 델타 = 살아 있는 그랜트의 예약 합. 매 걸음.
+- `I1_Sum`(계약 I1) — 공유 카운터 + 모든 스레드 델타 = 살아 있는 그랜트가 쥔 몫(`memctx_grant_charge`)의 합. 매 걸음. (12-15 전: 예약 합)
+- `AdmitBound`(12-15, 리뷰 r4924474625) — 함께 시작한 연산자가 모두 상한을 받지 못한다: 살아 있는 그랜트 합 ≤ L + (Batch−1)×(스레드 수−1) − 1 + 상한 최대 + 하한×(쥔 수−1).
 - `I2_ReleasedOnce` — 받은 그랜트는 정확히 한 번 놓인다(두 번 없음, 연산자가 사라질 때 빠짐 없음).
 - `I3_GrantBounds`(계약 I2) — 그랜트는 [min(하한, 상한), 상한].
 - `BudgetExact` — 실행 중 예산의 granted = 그 실행(serial)의 살아 있는 그랜트 합. `BudgetClean` — 실행이 끝나면 granted 0(`memctx_budget_end` debug 확인).
@@ -64,6 +74,29 @@
 | before_aptr_exact (같은 것, ExactAtRest 만) | 위반 | 위반 `ExactAtRest` — 6상태: … → MainClear → t1 End 에서 t1 의 정확한 합이 −예약(코어: −816, 워커 +816) |
 
 (12-12 2회차 — 위 표의 after·after_q·before·before_sum·cross·cross_sum 은 APTR 변수를 더한 판으로 다시 돌려 같은 판정: after 819,959 · after_q 489,907 · before I2(3상태) · before_sum I1 · cross BudgetExact · cross_sum 119,626)
+
+## 결과 (2026-12-15, 받는 순간 예약 — 엔진 ab1291e0b, TLC 2.19 / tla2tools 1.7.4, 워커 4, taskset 24-27)
+after·after_q 는 `ShrinkVals = {2}` 와 `AdmitBound` 를 더한 판, 나머지 옛 cfg 는 `RESERVE_AT_ACQUIRE = TRUE`·`ShrinkVals = {}`·`CovVals = {}` 만 더해 다시 돌렸다.
+
+| cfg | 기대 | 결과 |
+|---|---|---|
+| after (Shrink, AdmitBound 포함) | 성립 | 성립 — 상태 6,030,871 · 고유 421,181 · 깊이 27 · 36.4s |
+| after_q (Q = 6) | 성립 | 성립 — 상태 5,144,787 · 고유 364,803 · 깊이 27 · 37.7s |
+| after_admit (L = 4 — 상한 하나가 L/2 의 두 배) | 성립 | 성립 — 상태 2,632,083 · 고유 200,473 · 깊이 27 · 22.9s |
+| before_admit (`RESERVE_AT_ACQUIRE = FALSE` = PR head 09b45889b, AdmitBound 만) | 위반 | 위반 `AdmitBound` — 반례 4상태: t1 Begin → a1 Start(server 0 → 8) → t2 w2 Start(server 여전히 0 → 8): 합 16 > 한계 14. 아무도 예약하기 전에 시작한 둘이 모두 상한을 받는다 |
+| after_cover (`CovVals = {2, 8}`, 실행 1·시작 1) | 성립 | 성립 — 상태 12,067,651 · 고유 599,366 · 깊이 23 · 65.7s |
+| before (LEAK_ON_ERROR) | 위반 | 위반 `I1_Sum` — 3상태(이제 그랜트 자체가 카운터에 있어, 놓지 않고 버리면 예약이 0 이어도 합이 깨진다 — 전에는 I2 가 먼저) |
+| before_sum | 위반 | 위반 `I1_Sum` — 3상태 |
+| cross (CROSS_RELEASE) | 위반 | 위반 `BudgetExact` — 4상태 |
+| cross_sum | 성립 | 성립 — 상태 206,941 · 고유 21,745 · 깊이 17 · 5.5s |
+| after_aptr_small | 성립 | 성립 — 상태 1,719,424 · 고유 125,689 · 깊이 24 · 16.8s |
+| before_aptr | 위반 | 위반 `OwnerReleases` — 5상태 |
+| before_aptr_exact | 위반 | 위반 `ExactAtRest` — 5상태 |
+
+읽는 법: 받는 순간 예약은 **놓지 않고 버린 그랜트의 값을 키운다** — 전에는 예약(대개 작다)만 표류했지만 이제 상한 전체가 S 에 남는다(before·before_sum 이
+3상태로 짧아진 이유). 모든 출구의 release(I2)가 더 중요해졌다 — debug 빌드의 `memctx_budget_end`·`ts->reserved` 검사가 잡는 범위는 그대로다.
+모델이 줄인 것: `Start` 의 델타 반영과 CAS 를 한 걸음으로 보았다(코드는 반영 → 읽기 → CAS 재시도; 다른 스레드가 끼면 다시 읽으므로 성공한 CAS 시점의
+한 걸음과 같다). 블록 집계(`in_use`·`cached`)는 여전히 모델 밖이다 — S 의 그 두 항은 relaxed 로드 그대로다.
 
 ## 왜 처음 판은 CTP 코어의 경로를 못 봤나
 처음 판(7b2f174)은 연산자마다 주인 스레드를 정해 두고 `Exit` 를 주인만 하게 했고, `End(t)` 의 선행 조건을 "그 스레드가 시작한 연산자가 모두 놓였다" 로

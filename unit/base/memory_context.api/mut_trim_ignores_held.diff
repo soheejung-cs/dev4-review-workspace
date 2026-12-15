@@ -1,0 +1,11 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -600,7 +600,7 @@
+ static inline bool
+ memctx_slot_is_free (size_t slot)
+ {
+-  return slot >= memctx_Backend.hwm || (memctx_Backend.slot_state[slot] & MEMCTX_SLOT_FREE) != 0;
++  return slot >= memctx_Backend.hwm || (memctx_Backend.slot_state[slot] & (MEMCTX_SLOT_FREE | MEMCTX_SLOT_KIND_MASK)) != 0;
+ }
+ 
+ /*

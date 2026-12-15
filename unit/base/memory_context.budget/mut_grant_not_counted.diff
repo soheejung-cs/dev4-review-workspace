@@ -1,0 +1,14 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -2857,9 +2857,9 @@
+       bytes = memctx_grant_compute (ceiling, floor, (s > 0) ? (uint64_t) s : 0, limit,
+ 				    (budget != NULL) ? budget->limit : 0, (budget != NULL) ? budget->granted : 0);
+     }
+-  while (!ATOMIC_CAS_64 (&memctx_Server_reserved.value, reserved, reserved + (INT64) bytes));
++  while (!ATOMIC_CAS_64 (&memctx_Server_reserved.value, reserved, reserved));
+   /* in the server's total already: the thread's exact sum follows, its delta does not move */
+-  ts->reserved += (int64_t) bytes;
++  memctx_reserve (ts, 0);
+   grant->bytes = bytes;
+   grant->reserved = 0;
+   grant->in_context = 0;

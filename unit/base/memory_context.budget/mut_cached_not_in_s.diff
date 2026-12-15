@@ -1,0 +1,12 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -3050,8 +3050,7 @@
+   INT64 s;
+ 
+   memctx_account_flush (memctx_get_thread_state (NULL));
+-  s = ATOMIC_INC_64 (&memctx_Server_in_use.value, 0) + ATOMIC_INC_64 (&memctx_Server_cached.value, 0)
+-    + ATOMIC_INC_64 (&memctx_Server_reserved.value, 0);
++  s = ATOMIC_INC_64 (&memctx_Server_in_use.value, 0) + ATOMIC_INC_64 (&memctx_Server_reserved.value, 0);
+   return (s > 0) ? (uint64_t) s : 0;
+ }
+ 

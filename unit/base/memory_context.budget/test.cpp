@@ -17,20 +17,31 @@
  *       does nothing; an acquire on a held grant releases it first
  *   B2 [contract] budget: grants sum in it, shrink gives the rest back, release takes a grant out, a nested budget
  *       gets at most its parent's remainder (1, not 0, when nothing is left); D: a grant alive at the end is reported
- *   B3 [contract] reservations: the thread's exact sum follows every reserve; a delta under 1 MiB stays with the
- *       thread until the trim, one of 1 MiB reaches the server counter at once; release brings both back
+  *   B3 [contract] a grant counts from the moment it is taken (review r4924474625): the server counter moves by the
+ *       grant at the acquire, with no trim; what the operator reserves within its grant moves nothing; what it
+ *       reserves past it moves the thread's sum by the excess only -- a delta under 1 MiB stays with the thread
+ *       until the trim, one of 1 MiB reaches the server counter at once; release brings everything back
  *   B4 [contract] exits: the normal end, an error path's clear followed by the final clear, a restart without a
  *       clear, an interrupt between reserve and clear -- each grant's reservation and budget share go back exactly
  *       once (the thread's sum and the budget back to their start)
  *   B5 [contract] a stale budget pointer (the same object begun again, a new serial) is never matched; an outer
  *       grant released while a nested execution runs finds the outer budget
- *   B6 [contract] pressure: reservations past L/2 make the next grant what memctx_grant_compute gives for that S
- *       (smaller than the ceiling, at least ceiling / 16); their release gives the ceiling back
+  *   B6 [contract] pressure: a grant held past L/2 makes the next grant what memctx_grant_compute gives for that S
+ *       (smaller than the ceiling, at least ceiling / 16); its release gives the ceiling back
  *   B7 [contract] two threads: a grant taken on one and released on the other keeps I1 (the counter plus both
  *       deltas is back at its start, and so is the counter after both trims); the releasing thread finds no budget
  *       of the other's
  *   B8 [contract] (debug build) a reservation or a release made on a thread that did not acquire the grant, and a
  *       thread releasing more than it reserved, are each reported at the call (bb0cd0369)
+  *   B9 [contract] operators that start together cannot all take their ceilings (review r4924474625): 32 grants of
+ *       8 MiB taken in a row with L = 64 MiB, nothing reserved by any of them, sum to at most L + one ceiling, the
+ *       later ones are smaller, the last ones 0; the same from 8 threads at once (the grant is decided and counted
+ *       in one step); before the fix every one of them was 8 MiB (256 MiB against an L of 64)
+ *   B10 [contract] no double count: reserve within the grant, shrink, memctx_grant_in_context and release each move
+ *       the thread's exact sum to max (bytes - in_context, reserved) of the grant, never to bytes + reserved; a
+ *       shrink gives the difference back at once; a grant not held moves nothing
+ *   B11 [contract] the runs a thread keeps count in S (review r4924474659): blocks released into the cache and the
+ *       pending list leave S where it was, the trim takes the pending ones out and leaves the kept ones in
  *   L1 [contract] large chunk: 16 byte aligned, outside the range, counted in the context, the thread and the
  *       server; memctx_free_large gives it back
  *   L2 [contract] calloc_large is zeroed (2 MiB); a chunk of no context is plain (no count anywhere)
@@ -92,6 +103,7 @@ memctx_server_work_mem_limit (void)
 /* ---- hooks (hooks.cpp) ---- */
 INT64 memctx_hook_server_reserved_raw (void);
 INT64 memctx_hook_server_in_use_raw (void);
+INT64 memctx_hook_server_cached_raw (void);
 
 static const size_t MIB = (size_t) 1024 * 1024;
 static const uint64_t GIB = (uint64_t) 1024 * 1024 * 1024;
@@ -236,11 +248,12 @@ TEST_CASE ("B1 acquire and release without a budget", "[contract]")
   const int64_t r0 = tl_state.reserved;
   (void) memctx_grant_acquire (nullptr, &g, 8 * MIB, MIB);
   memctx_grant_reserve (nullptr, &g, 3 * MIB);
-  (void) memctx_grant_acquire (nullptr, &g, 4 * MIB, MIB);
+    (void) memctx_grant_acquire (nullptr, &g, 4 * MIB, MIB);
   CHECK (g.bytes == 4 * MIB);
   CHECK (g.reserved == 0);
-  CHECK (tl_state.reserved == r0);
+  CHECK (tl_state.reserved == r0 + (int64_t) (4 * MIB));	/* the new grant alone: the old one went with its reservation */
   memctx_grant_release (nullptr, &g);
+  CHECK (tl_state.reserved == r0);
   flush ();
 }
 
@@ -321,19 +334,31 @@ TEST_CASE ("B3 reservations: exact per thread, batched to the server", "[contrac
   MEMCTX_GRANT g;
   memset (&g, 0, sizeof (g));
 
+    /* the grant is in the server's counter when the acquire returns: no trim, no batch in between */
   (void) memctx_grant_acquire (nullptr, &g, 8 * MIB, 0);
+  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) (8 * MIB));
+  CHECK (tl_state.reserved == r0 + (int64_t) (8 * MIB));
+  CHECK (tl_state.delta_reserved == 0);
+  /* what the operator keeps within its grant is the memory the grant already counts */
   memctx_grant_reserve (nullptr, &g, 100 * 1024);
-  CHECK (tl_state.reserved == r0 + 100 * 1024);
-  CHECK (memctx_hook_server_reserved_raw () == raw0);	/* under the batch: still the thread's */
+  memctx_grant_reserve (nullptr, &g, 8 * MIB);
+  CHECK (g.reserved == (int64_t) (8 * MIB));
+  CHECK (tl_state.reserved == r0 + (int64_t) (8 * MIB));
+  CHECK (tl_state.delta_reserved == 0);
+  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) (8 * MIB));
+  /* past the grant: the excess only, batched as before */
+  memctx_grant_reserve (nullptr, &g, 8 * MIB + 100 * 1024);
+  CHECK (tl_state.reserved == r0 + (int64_t) (8 * MIB + 100 * 1024));
+  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) (8 * MIB));	/* under the batch: still the thread's */
   CHECK (tl_state.delta_reserved == 100 * 1024);
-  memctx_grant_reserve (nullptr, &g, 2 * MIB);	/* +1.9 MiB: the batch passed */
-  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) (2 * MIB));
+  memctx_grant_reserve (nullptr, &g, 10 * MIB);	/* +1.9 MiB: the batch passed */
+  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) (10 * MIB));
   CHECK (tl_state.delta_reserved == 0);
-  memctx_grant_reserve (nullptr, &g, 2 * MIB - 4096);
+  memctx_grant_reserve (nullptr, &g, 10 * MIB - 4096);
   CHECK (tl_state.delta_reserved == -4096);
-  CHECK (memctx_server_work_mem () >= (uint64_t) (2 * MIB - 4096));	/* flushes the caller */
+  CHECK (memctx_server_work_mem () >= (uint64_t) (10 * MIB - 4096));	/* flushes the caller */
   CHECK (tl_state.delta_reserved == 0);
-  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) (2 * MIB - 4096));
+  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) (10 * MIB - 4096));
 
   memctx_grant_release (nullptr, &g);
   CHECK (tl_state.reserved == r0);
@@ -445,10 +470,11 @@ TEST_CASE ("B6 pressure shrinks the next grant", "[contract]")
   memset (&big, 0, sizeof (big));
   memset (&next, 0, sizeof (next));
 
-  /* S past L/2: an operator reserves 40 MiB (flushed at once: past the batch) */
-  (void) memctx_grant_acquire (nullptr, &big, 128 * MIB, 0);
+    /* S past L/2: an operator holds a grant of 40 MiB (in S from its acquire; what it reserves of it adds nothing) */
+  CHECK (memctx_grant_acquire (nullptr, &big, 40 * MIB, 0) == 40 * MIB);
   memctx_grant_reserve (nullptr, &big, 40 * MIB);
-  const INT64 s = memctx_hook_server_in_use_raw () + memctx_hook_server_reserved_raw ();
+  const INT64 s =
+    memctx_hook_server_in_use_raw () + memctx_hook_server_cached_raw () + memctx_hook_server_reserved_raw ();
   REQUIRE (s > (INT64) (32 * MIB));
   const uint64_t want = memctx_grant_compute (8 * MIB, MIB, (uint64_t) s, g_limit, 0, 0);
   CHECK (memctx_grant_acquire (nullptr, &next, 8 * MIB, MIB) == want);
@@ -459,7 +485,8 @@ TEST_CASE ("B6 pressure shrinks the next grant", "[contract]")
   /* the reservation goes: the ceiling again */
   memctx_grant_release (nullptr, &big);
   flush ();
-  const INT64 s2 = memctx_hook_server_in_use_raw () + memctx_hook_server_reserved_raw ();
+    const INT64 s2 =
+    memctx_hook_server_in_use_raw () + memctx_hook_server_cached_raw () + memctx_hook_server_reserved_raw ();
   REQUIRE (s2 <= (INT64) (32 * MIB));
   CHECK (memctx_grant_acquire (nullptr, &next, 8 * MIB, MIB) == 8 * MIB);
   memctx_grant_release (nullptr, &next);
@@ -479,10 +506,11 @@ TEST_CASE ("B7 a release on another thread keeps the sum", "[contract]")
   memctx_budget_begin (&tl_state, &mine, 0);
   (void) memctx_grant_acquire (nullptr, &big, 8 * MIB, 0);
   (void) memctx_grant_acquire (nullptr, &small, 8 * MIB, 0);
-  memctx_grant_reserve (nullptr, &big, 3 * MIB);	/* flushed */
-  memctx_grant_reserve (nullptr, &small, 100 * 1024);	/* this thread's delta */
+    memctx_grant_reserve (nullptr, &big, 11 * MIB);	/* 3 MiB past its grant: flushed */
+  memctx_grant_reserve (nullptr, &small, 8 * MIB + 100 * 1024);	/* 100 KiB past: this thread's delta */
   const int64_t my_delta = tl_state.delta_reserved;
-  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) (3 * MIB));
+  CHECK (my_delta == 100 * 1024);
+  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) (16 * MIB + 3 * MIB));
 
   int64_t other_delta = 0, other_reserved = 0;
   bool other_saw_budget = true;
@@ -497,10 +525,10 @@ TEST_CASE ("B7 a release on another thread keeps the sum", "[contract]")
   });
   t.join ();
   CHECK (!other_saw_budget);
-  CHECK (other_reserved == -(int64_t) (3 * MIB + 100 * 1024));
-  /* I1: the counter plus both threads' deltas is where it was before the reservations (the other thread's delta
-   * went in with its trim) */
-  CHECK (other_delta == -(int64_t) (100 * 1024));
+    CHECK (other_reserved == -(int64_t) (16 * MIB + 3 * MIB + 100 * 1024));
+    /* I1: the counter plus both threads' deltas is where it was before the grants (each release on the other thread
+   * passed the batch, so it left no delta there; this thread still holds its 100 KiB) */
+  CHECK (other_delta == 0);
   CHECK (memctx_hook_server_reserved_raw () + my_delta == raw0);
   flush ();
   CHECK (memctx_hook_server_reserved_raw () == raw0);
@@ -509,8 +537,8 @@ TEST_CASE ("B7 a release on another thread keeps the sum", "[contract]")
   CHECK (mine.granted == 16 * MIB);
   mine.granted = 0;
   memctx_budget_end (&tl_state, &mine);
-  /* the exact sum of this thread kept its reservations: give them back for the next cases */
-  tl_state.reserved -= (int64_t) (3 * MIB + 100 * 1024);
+    /* the exact sum of this thread kept what its grants held: give it back for the next cases */
+  tl_state.reserved -= (int64_t) (16 * MIB + 3 * MIB + 100 * 1024);
 }
 
 #if !defined (NDEBUG)
@@ -528,9 +556,9 @@ TEST_CASE ("B8 (debug) a reserve or a release off the grant's thread stops at it
   std::string reserve_msg, release_msg;
   std::thread t ([&] ()
   {
-    memctx_grant_reserve (nullptr, &g, 8192);	/* +4096 here: not the grant's thread */
+        memctx_grant_reserve (nullptr, &g, 8192);	/* not the grant's thread (within the grant: no sum moves) */
     reserve_msg = g_last_check;
-    memctx_grant_release (nullptr, &g);	/* -8192 here, which reserved 4096: both checks */
+    memctx_grant_release (nullptr, &g);	/* the grant's 8 MiB off a thread that holds none: both checks */
     release_msg = g_last_check;
     memctx_thread_trim (&tl_state);
   });
@@ -538,11 +566,198 @@ TEST_CASE ("B8 (debug) a reserve or a release off the grant's thread stops at it
   CHECK (g_check_failed.load () == before + 3);
   CHECK (reserve_msg.find ("another thread than its grant") != std::string::npos);
   CHECK (release_msg.find ("released more than it reserved") != std::string::npos);
-  /* this thread's exact sum kept its 4096: give it back for the next cases */
-  tl_state.reserved -= 4096;
+    /* this thread's exact sum kept the grant: give it back for the next cases */
+  tl_state.reserved -= (int64_t) (8 * MIB);
   flush ();
 }
 #endif
+
+/* the grants of n operators that start one after another, none of which has allocated yet */
+static uint64_t
+start_together (MEMCTX_GRANT *g, int n, uint64_t ceiling, uint64_t *last)
+{
+  uint64_t sum = 0;
+
+  for (int i = 0; i < n; i++)
+    {
+      memset (&g[i], 0, sizeof (g[i]));
+      *last = memctx_grant_acquire (nullptr, &g[i], ceiling, 0);
+      sum += *last;
+    }
+  return sum;
+}
+
+TEST_CASE ("B9 operators starting together cannot all take their ceilings", "[contract]")
+{
+  flush ();
+  g_limit = 64 * MIB;
+  const INT64 raw0 = memctx_hook_server_reserved_raw ();
+  const INT64 s0 = memctx_hook_server_in_use_raw () + memctx_hook_server_cached_raw () + raw0;
+  REQUIRE (s0 < (INT64) (8 * MIB));	/* the suite's own blocks: well under L / 2 */
+  enum { N = 32 };
+  static MEMCTX_GRANT g[N];
+  uint64_t last = 0;
+
+  /* one thread, in a row: nobody reserved a byte, yet each sees the grants before it */
+  uint64_t sum = start_together (g, N, 8 * MIB, &last);
+  CHECK (g[0].bytes == 8 * MIB);	/* an unloaded server: the ceiling, as before */
+  CHECK (sum <= g_limit + 8 * MIB);	/* before: 32 x 8 MiB = 256 MiB */
+  CHECK (sum >= g_limit / 2);
+  CHECK (last == 0);		/* S at L: the floor */
+  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) sum);
+  for (int i = 1; i < N; i++)
+    {
+      CHECK (g[i].bytes <= g[i - 1].bytes);
+    }
+  for (int i = 0; i < N; i++)
+    {
+      memctx_grant_release (nullptr, &g[i]);
+    }
+  flush ();
+  CHECK (memctx_hook_server_reserved_raw () == raw0);
+
+  /* eight threads at once, four grants each: decided and counted in one step, so the bound is the same */
+  enum { T = 8, PER = 4 };
+  static MEMCTX_GRANT tg[T][PER];
+  std::atomic<uint64_t> total {0};
+  std::atomic<int> ready {0};
+  std::atomic<bool> go {false}, done {false};
+  std::thread th[T];
+  for (int t = 0; t < T; t++)
+    {
+      th[t] = std::thread ([&, t] ()
+      {
+	uint64_t mine = 0, l = 0;
+	ready++;
+	while (!go.load ())
+	  {
+	    std::this_thread::yield ();
+	  }
+	mine = start_together (tg[t], PER, 8 * MIB, &l);
+	total += mine;
+	ready--;
+	while (!done.load ())
+	  {
+	    std::this_thread::yield ();
+	  }
+	for (int i = 0; i < PER; i++)
+	  {
+	    memctx_grant_release (nullptr, &tg[t][i]);
+	  }
+	memctx_thread_trim (&tl_state);
+      });
+    }
+  while (ready.load () != T)
+    {
+      std::this_thread::yield ();
+    }
+  go = true;
+  while (ready.load () != 0)
+    {
+      std::this_thread::yield ();
+    }
+  CHECK (total.load () <= g_limit + 8 * MIB);
+  CHECK (total.load () >= g_limit / 2);
+  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) total.load ());
+  done = true;
+  for (int t = 0; t < T; t++)
+    {
+      th[t].join ();
+    }
+  CHECK (memctx_hook_server_reserved_raw () == raw0);
+  g_limit = 1024 * GIB;
+}
+
+TEST_CASE ("B10 a grant and what its operator reports count once", "[contract]")
+{
+  g_limit = 1024 * GIB;
+  flush ();
+  const INT64 raw0 = memctx_hook_server_reserved_raw ();
+  const int64_t r0 = tl_state.reserved;
+  MEMCTX_BUDGET budget;
+  MEMCTX_GRANT g;
+  memset (&g, 0, sizeof (g));
+  auto held = [&] () { return tl_state.reserved - r0; };
+
+  memctx_budget_begin (&tl_state, &budget, 0);
+  (void) memctx_grant_acquire (nullptr, &g, 8 * MIB, 0);
+  CHECK (held () == (int64_t) (8 * MIB));
+  /* the hash join's order: its estimate at the start, its table at the end -- never the grant plus the table */
+  memctx_grant_reserve (nullptr, &g, 6 * MIB);
+  CHECK (held () == (int64_t) (8 * MIB));
+  memctx_grant_reserve (nullptr, &g, 2 * MIB);
+  CHECK (held () == (int64_t) (8 * MIB));
+  /* a shrink to what it keeps gives the rest back at once, to the server and to the budget */
+  memctx_grant_shrink (nullptr, &g, 2 * MIB);
+  CHECK (held () == (int64_t) (2 * MIB));
+  CHECK (budget.granted == 2 * MIB);
+  /* past the (shrunk) grant: what it keeps */
+  memctx_grant_reserve (nullptr, &g, 3 * MIB);
+  CHECK (held () == (int64_t) (3 * MIB));
+  memctx_grant_reserve (nullptr, &g, 0);
+  CHECK (held () == (int64_t) (2 * MIB));
+  memctx_grant_release (nullptr, &g);
+  CHECK (held () == 0);
+
+  /* an operator whose memory is a context's: the blocks count it, the grant stops counting that much ahead */
+  (void) memctx_grant_acquire (nullptr, &g, 8 * MIB, 0);
+  memctx_grant_in_context (nullptr, &g, 3 * MIB);
+  CHECK (g.in_context == 3 * MIB);
+  CHECK (held () == (int64_t) (5 * MIB));
+  memctx_grant_reserve (nullptr, &g, 1 * MIB);	/* and a part outside contexts, within what is left of the grant */
+  CHECK (held () == (int64_t) (5 * MIB));
+  memctx_grant_reserve (nullptr, &g, 6 * MIB);	/* outside part past what is left */
+  CHECK (held () == (int64_t) (6 * MIB));
+  memctx_grant_reserve (nullptr, &g, 0);
+  memctx_grant_in_context (nullptr, &g, 20 * MIB);	/* the context outgrew the grant: nothing ahead */
+  CHECK (held () == 0);
+  memctx_grant_in_context (nullptr, &g, 0);	/* the context was reset */
+  CHECK (held () == (int64_t) (8 * MIB));
+  memctx_grant_release (nullptr, &g);
+  CHECK (held () == 0);
+  CHECK (budget.granted == 0);
+
+  /* a grant not held moves nothing */
+  memctx_grant_in_context (nullptr, &g, 4 * MIB);
+  memctx_grant_shrink (nullptr, &g, 1);
+  CHECK (held () == 0);
+  CHECK (g.in_context == 0);
+  memctx_budget_end (&tl_state, &budget);
+  flush ();
+  CHECK (memctx_hook_server_reserved_raw () == raw0);
+}
+
+TEST_CASE ("B11 the runs a thread keeps count in the server's work memory", "[contract]")
+{
+  backend ();
+  g_limit = 1024 * GIB;
+  flush ();
+  const uint64_t s0 = memctx_server_work_mem ();
+  const size_t cached0 = tl_state.cached_bytes;
+  MEMCTX *ctx = memctx_create (nullptr, "B11", MEMCTX_ROW, nullptr);
+  REQUIRE (ctx != nullptr);
+
+  /* 2 MiB of row blocks: past the thread's cache (256 KiB here), so most of them go pending at the reset */
+  for (int i = 0; i < 2048; i++)
+    {
+      REQUIRE (memctx_alloc (ctx, 1024) != nullptr);
+    }
+  const uint64_t s_full = memctx_server_work_mem ();
+  CHECK (s_full >= s0 + 2 * MIB - cached0);
+  memctx_reset (ctx);
+  CHECK (tl_state.pending_bytes >= MIB);
+  /* released by the context, still the thread's: S did not move (before: it fell by what went to the cache) */
+  CHECK (memctx_server_work_mem () == s_full);
+  memctx_delete (ctx);
+  CHECK (memctx_server_work_mem () == s_full);
+  const size_t pending = tl_state.pending_bytes;
+  /* the trim gives the pending runs back to the system: out of S; the kept ones stay in */
+  memctx_thread_trim (&tl_state);
+  CHECK (tl_state.pending_bytes == 0);
+  CHECK (memctx_server_work_mem () == s_full - pending);
+  CHECK (memctx_server_work_mem () >= s0 - cached0 + tl_state.cached_bytes);
+  CHECK (memctx_hook_server_cached_raw () >= (INT64) tl_state.cached_bytes);
+}
 
 /* ---------------------------------------------------------------------------------------- */
 /* large chunks */

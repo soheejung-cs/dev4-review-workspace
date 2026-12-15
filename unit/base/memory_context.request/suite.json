@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 3단계 요청 컨텍스트(server) — 구간 begin/end(요청 컨텍스트가 base·current, 끝에 reset·세대 +1·trim), 깊이 중첩(안쪽 end 는 reset 안 함), 늦은 해제·realloc no-op+카운터(다시 깎인 주소는 구별 못 함 = 한계), 남의 스레드 해제·realloc no-op(pthread), memctx_request_context=no, retire 반환(memctx_thread_release), memctx_request_max_chunk, 지연 실행 컨텍스트(memctx_init_lazy), conf 기반 예약·L 식, debug live 수·오용 보고 + Q4b(리뷰 r4924474575): 주인 컨텍스트 저장소를 읽을 수 없게 해도 남의 스레드 free·is_live·realloc 은 블록 머리의 스레드 값만 보고 거절",
+ "name": "CBRD-28848 3단계 요청 컨텍스트(server) — 구간 begin/end(요청 컨텍스트가 base·current, 끝에 reset·세대 +1·trim), 깊이 중첩(안쪽 end 는 reset 안 함), 늦은 해제·realloc no-op+카운터(다시 깎인 주소는 구별 못 함 = 한계), 남의 스레드 해제·realloc no-op(pthread), memctx_request_context=no, retire 반환(memctx_thread_release), memctx_request_max_chunk, 지연 실행 컨텍스트(memctx_init_lazy), conf 기반 예약·L 식, debug live 수·오용 보고 + Q4b(리뷰 r4924474575): 주인 컨텍스트 저장소를 읽을 수 없게 해도 남의 스레드 free·is_live·realloc 은 블록 머리의 스레드 값만 보고 거절 + 리뷰 대응 12-15: Q7 memctx_request_max_chunk 제거(요청 컨텍스트도 bypass 까지), Q9 자동 L = base/2(하한 64MiB — 1GiB 하한 제거), Q10 cgroup 한도는 자기 그룹부터 마운트까지 가장 작은 값(v2·v1, 가짜 트리)",
  "file": "src/base/memory_context.c",
  "mode": "server",
  "seams": [
@@ -13,7 +13,8 @@
   "memctx_request_begin",
   "memctx_thread_release",
   "memctx_init_lazy",
-  "memctx_reserve_compute"
+  "memctx_reserve_compute",
+  "memctx_cgroup_limit_under"
  ],
  "watch": [
   "src/base/memory_context.h",
@@ -43,7 +44,8 @@
    "54cf293bd(CBRD-28848-fix, PR#9229 리뷰 대응 묶음 1) release 11/11 PASS, debug 12/12 PASS (Q4b 포함)",
    "54cf293bd + mut_no_owner_check.diff(release, \"Q4 another*\"): Q4 FAIL(test.cpp:319~321)",
    "54cf293bd + mut_no_epoch_check.diff(release): Q2·Q3 FAIL",
-   "09b45889b(수정 전)에는 Q4b 가 컴파일되지 않는다(memctx_block_thread 없음) — 수정 전 코드는 ctx->ts 를 읽어 이 케이스에서 SIGSEGV 가 난다(정적 확인)"
+   "09b45889b(수정 전)에는 Q4b 가 컴파일되지 않는다(memctx_block_thread 없음) — 수정 전 코드는 ctx->ts 를 읽어 이 케이스에서 SIGSEGV 가 난다(정적 확인)",
+   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release 12/12·debug 13/13 PASS. memctx_cgroup_limit () 본체(os::cgroup 로 마운트·그룹을 얻는 부분)는 단위 바이너리가 libstdc++fs 를 링크하지 않아 여기서 돌리지 않는다 — .50 에서 따로 빌드해 68719476736(컨테이너 한도 64GiB) 확인"
   ]
  }
 }

@@ -21,8 +21,14 @@
  *       realloc of the old address are settled by the slot states (a GENERAL slot that starts no run): refused,
  *       counted, the new chunk's bytes unchanged
  *
+  *   C4  [contract] (PR#9229 self review G2-04) a used-up range says so and does not pay for it at every request: the
+ *       error log line of a refusal is written at the first one and at each power of two of their count (release
+ *       builds too), and a request the merged runs cannot serve does not merge again until a GENERAL run came back
+ *       to the range (a ROW run coming back does not count: ROW runs never merge)
+ *
  * Real code: memory_context.c (unit under test).  Faked: memctx_get_thread_state () (thread_local state),
- * memctx_check_failed () (counts), memctx_debug_log_bypass () (no log).  The range is 64 MiB (memctx_reserve_size's
+ * memctx_check_failed () (counts), memctx_debug_log_bypass () (no log), memctx_log_refusal () (records its
+ * arguments instead of writing the error log).  The range is 64 MiB (memctx_reserve_size's
  * minimum, 1024 slots), thread cache 0 (every released run waits on the pending list until the trim).
  */
 #include "catch.hpp"
@@ -60,9 +66,20 @@ memctx_debug_log_bypass (INT64, size_t)
 {
 }
 
+/* the range's refusals as the error log would get them */
+static std::vector<INT64> g_logged;
+
+void
+memctx_log_refusal (INT64 n, uint32_t, int)
+{
+  g_logged.push_back (n);
+}
+
 /* ---- hooks (hooks.cpp, appended to the TU) ---- */
 size_t memctx_hook_fresh_slots (void);
 size_t memctx_hook_range_slots (void);
+bool memctx_hook_general_dirty (void);
+INT64 memctx_hook_refusals (void);
 
 static const size_t RESERVE = (size_t) 64 << 20;
 
@@ -153,15 +170,15 @@ TEST_CASE ("C1 ROW runs never merge: a late free of an old row value stays a no-
       memset (big, 0x01, big_size);	/* a header read from these bytes names GENERAL */
     }
 
-  /* every old row value: its slot still reads a ROW or a zero header, and its late free does nothing */
+    /* every old row value: its slot is still a ROW slot (asked of the slot states: a run the range holds free may
+   * have lost its access, it is not read), and its late free does nothing */
   int bad = 0;
   for (char *v : olds)
     {
-      const MEMCTX_BLOCK *blk = memctx_block_of (v);
-      if (blk->kind != MEMCTX_ROW && blk->kind != MEMCTX_KIND_NONE)
+      if ((memctx_ptr_slot (v) & MEMCTX_SLOT_KIND_MASK) != MEMCTX_ROW)
 	{
 	  bad++;
-	  continue;		/* its free would follow a garbage owner */
+	  continue;		/* its free would be taken for a GENERAL chunk's */
 	}
       memctx_free (v);
     }
@@ -252,4 +269,74 @@ TEST_CASE ("C3 a late free of an address inside a merged GENERAL run is refused 
   memctx_thread_trim (&tl_state);
   CHECK (tl_state.live_contexts == 0);
   CHECK (tl_state.mem_allocated == 0);
+}
+
+TEST_CASE ("C4 a used-up range logs its refusals rarely and does not merge again for each", "[contract]")
+{
+  backend ();
+  REQUIRE (memctx_hook_fresh_slots () == 0);
+  /* C1 ran the range out (its loop's last request, then its two-slot row value when that was refused): each refusal
+   * so far was offered to the log exactly at 1, 2, 4, ... */
+  const INT64 before = memctx_hook_refusals ();
+  REQUIRE (before >= 1);
+  REQUIRE (!g_logged.empty ());
+  CHECK (g_logged[0] == 1);
+  for (INT64 n : g_logged)
+    {
+      CHECK ((n & (n - 1)) == 0);
+    }
+
+  /* a request no free run can serve, however they merge: a run longer than the 64 GENERAL slots the range has */
+  MEMCTX *gen = memctx_create (nullptr, "gen4", MEMCTX_GENERAL, nullptr);
+  REQUIRE (gen != nullptr);
+  const size_t logged0 = g_logged.size ();
+  /* C3 gave its GENERAL runs back: a merge is worth one try */
+  CHECK (memctx_hook_general_dirty ());
+  std::vector<void *> held;
+  for (int i = 0; i < 40; i++)
+    {
+      /* 9 slots each: 64 GENERAL slots (one is gen4's own block) serve 7 of them, the rest are refused */
+      void *c = memctx_alloc (gen, 9 * MEMCTX_SLOT_SIZE - 4096);
+      if (c != nullptr)
+	{
+	  held.push_back (c);
+	}
+      else
+	{
+	  /* refused after a merge, or without one: either way none is pending now */
+	  CHECK (!memctx_hook_general_dirty ());
+	}
+    }
+  CHECK (held.size () >= 6);
+  CHECK (held.size () <= 7);
+  const INT64 refused = memctx_hook_refusals () - before;
+  CHECK (refused == (INT64) (40 - held.size ()));
+  /* 33 or 34 refusals crossed at most 6 powers of two (and at least 4 from any start under 4): never one line each */
+  CHECK (g_logged.size () - logged0 <= 6);
+  CHECK (g_logged.size () - logged0 >= 1);
+  for (INT64 n : g_logged)
+    {
+      CHECK ((n & (n - 1)) == 0);
+    }
+
+  /* a ROW run back to the range changes nothing for GENERAL requests */
+  MEMCTX *row = memctx_create (nullptr, "row4", MEMCTX_ROW, nullptr);
+  if (row != nullptr)
+    {
+      memctx_delete (row);
+      memctx_thread_trim (&tl_state);
+      CHECK (!memctx_hook_general_dirty ());
+    }
+  /* a GENERAL run back: the next request that finds no run may merge again, and does */
+  memctx_free (held.back ());
+  held.pop_back ();
+  memctx_thread_trim (&tl_state);
+  CHECK (memctx_hook_general_dirty ());
+  void *again = memctx_alloc (gen, 9 * MEMCTX_SLOT_SIZE - 4096);
+  CHECK (again != nullptr);	/* the exact run that came back */
+  CHECK (memctx_alloc (gen, 12 * MEMCTX_SLOT_SIZE) == nullptr);
+  CHECK (!memctx_hook_general_dirty ());
+  memctx_delete (gen);
+  memctx_thread_trim (&tl_state);
+  CHECK (tl_state.live_contexts == 0);
 }

@@ -96,7 +96,7 @@ static const size_t BYPASS = (size_t) 1024 * 1024;
 static cubthread::entry *
 setup ()
 {
-  static const MEMCTX_CONFIG config = { true, (size_t) 64 << 20, (size_t) 256 << 10, BYPASS, true, 0 };
+  static const MEMCTX_CONFIG config = { true, (size_t) 64 << 20, (size_t) 256 << 10, BYPASS, true };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
   if (g_entry == nullptr)

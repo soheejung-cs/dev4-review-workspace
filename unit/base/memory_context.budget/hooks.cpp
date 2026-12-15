@@ -10,3 +10,9 @@ memctx_hook_server_in_use_raw (void)
 {
   return memctx_Server_in_use.value;
 }
+
+INT64
+memctx_hook_server_cached_raw (void)
+{
+  return memctx_Server_cached.value;
+}

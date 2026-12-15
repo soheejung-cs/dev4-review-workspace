@@ -1,0 +1,10 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -1961,7 +1961,6 @@
+ 	{
+ 	  return NULL;
+ 	}
+-      memctx_general_carve_rest (ctx);
+       memctx_attach_block (ctx, blk);
+       ctx->bump_ptr = memctx_block_data (blk, MEMCTX_GENERAL);
+       ctx->bump_end = memctx_block_end (blk);

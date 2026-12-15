@@ -47,3 +47,41 @@ memctx_hook_state (void)
 {
   return memctx_Backend.state;
 }
+
+/* the top of the writable part, and of the part ever handed out (slots) */
+size_t
+memctx_hook_committed (void)
+{
+  size_t n;
+
+  pthread_mutex_lock (&memctx_Backend_lock);
+  n = memctx_Backend.committed;
+  pthread_mutex_unlock (&memctx_Backend_lock);
+  return n;
+}
+
+size_t
+memctx_hook_hwm (void)
+{
+  size_t n;
+
+  pthread_mutex_lock (&memctx_Backend_lock);
+  n = memctx_Backend.hwm;
+  pthread_mutex_unlock (&memctx_Backend_lock);
+  return n;
+}
+
+/* one past the highest slot some thread holds: every slot from there up is free or was never handed out */
+size_t
+memctx_hook_held_top (void)
+{
+  size_t n;
+
+  pthread_mutex_lock (&memctx_Backend_lock);
+  for (n = memctx_Backend.nslots; n > 0 && memctx_slot_is_free (n - 1); n--)
+    {
+      ;
+    }
+  pthread_mutex_unlock (&memctx_Backend_lock);
+  return n;
+}
