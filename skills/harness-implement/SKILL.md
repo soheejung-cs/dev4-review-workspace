@@ -52,7 +52,7 @@ python3 -m tools.harness.implement_pack --key CBRD-n --pr <PR>      # 리뷰 대
   shell TC 는 **private-ex 룰북을 먼저 읽는다**(`shell/AGENTS.md` → `shell/rules/test-perspectives.md`·`writing-rules.md`): 새 버그 수정 TC 는 쓰는 날의 반기 디렉터리 `shell/_06_issues/_<yy>_<1|2>h/`, release·debug 둘 다 CTP, **버그 수정이면 수정 없는 develop NOK·수정 빌드 OK 를 TC PR 에**, SQL 만으로 되는 시나리오는 sql TC 로. **TC push 는 엔진 PR 의 TC Branch Sync 가 끝나 Draft TC PR 이 생긴 뒤**(규칙 #058, H-91). **TC 파일을 `tc/pr-<n>` 에 push 했으면 그 TC PR 의 본문·제목을 같이 갱신한다** — 봇 기본 본문·`Draft: TC changes for PR` 제목을 남기지 않는다(사용자 지시 2026-11-03, 정본 메모리 PR브랜치-규칙 §3, 머지 전 검사 `tools/merge_gate.py` 4)). 쓰는 법: [`references/TC-PR-본문.md`](../../references/TC-PR-본문.md).
 
 ## S3.5 성능 변형의 동치 증명 — 성능 변형이면 필수 (사용자 지시 2026-11-20)
-같은 계산을 더 빠르게 다시 쓴 함수(SIMD·AoS→SoA·루프·분기 제거·표)는 **증명 → 벤치** 순서다(등록부 두 번째 #169). 정본 [`harness/동치검증-성능변형.md`](../../harness/동치검증-성능변형.md).
+같은 계산을 더 빠르게 다시 쓴 함수(SIMD·AoS→SoA·루프·분기 제거·표)는 **증명 → 벤치** 순서다(등록부 #208 — 2026-12-15 #169 중복에서 번호 바꿈). 정본 [`harness/동치검증-성능변형.md`](../../harness/동치검증-성능변형.md).
 1. 병목: S1.5 시간 지도에서 자기 시간이 큰 함수 하나, 캐시 미스는 Cachegrind(SA).
 2. 변형: 원래 함수는 두고 같은 시그니처로 쓴다 — plan `changes[].variant.kind`.
 3. 증명: `python3 tools/equiv/cbmc_equiv.py run --case <dir>`(템플릿 `tools/equiv/template/example`) — 원래·변형 본문을 소스와 글자 대조한 뒤 CBMC(`--unwinding-assertions`).
@@ -83,7 +83,7 @@ python3 -m tools.harness.implement_gate --plan <out>/plan.json [--base HEAD|upst
 
 ## 자가진화 체크리스트 (등록부 요약 — 원문은 references/자가진화-규칙.md)
 단계에 들어갈 때 그 절만 훑는다. 줄마다 "이럴 때 → 이렇게" 이고, 근거·사례는 번호로 등록부에서 본다.
-본문 단계에 이미 적힌 규칙(#003 #007 #058 #105 #114 #118 #120 #144 #154 #158 #159 #161 #169 #197)은 그 자리에 번호만 두었다.
+본문 단계에 이미 적힌 규칙(#003 #007 #058 #105 #114 #118 #120 #144 #154 #158 #159 #161 #197 #208)은 그 자리에 번호만 두었다.
 
 ### S0 준비·재현
 - 크래시가 실패 꼴 하나(없는 점 표기 이름 등)로 보고됨 → 같은 자리를 NULL 로 만드는 실패 종류 전부를 스윕, 원인 문장도 그 전부로 (#107)

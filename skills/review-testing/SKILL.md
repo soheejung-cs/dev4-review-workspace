@@ -95,7 +95,7 @@ description: 리뷰 검증 규율 — 이 PR 에 무엇을 돌릴지(CTP sql/med
 - MVCC 재평가 경로를 동시성으로 재현하면 → 선택 단계가 행을 잠그는지 먼저 보고, 그 함수 도달을 gdb 로 확인한 뒤에 쓴다 (#054)
 - 레코드 상태(INSID·DELID 등)로 갈리는 경로면 → SA 만으로 쓰지 말고 서버 모드 미커밋 INSERT·DELETE 로 만들어 지난 횟수 > 0 확인 (#072)
 - 재계획·플랜 캐시를 확인하면 → 서버 모드 `show trace` 의 `Query Plan:` 유무, 문장마다 별칭으로 캐시 키를 가른다 (#056)
-- 재배치·overflow 를 노리는 데이터면 → `repeat()` 말고 SHA-512 hex 로 키우고 `SHOW SLOTTED PAGE SLOTS` 로 슬롯 수 확인 (#076)
+- 재배치·overflow 를 노리는 데이터면 → `repeat()` 말고 SHA-512 hex 로 키우고 `SHOW SLOTTED PAGE SLOTS` 로 슬롯 수 확인 (#066 — #076 합침)
 - 동시 부하에서 위반이 나오면 → 드라이버 SQL 파일·세션 격리·고아 프로세스를 먼저 보고, 다시 재현될 때만 결함 (#077)
 - SQL 로 안 보이는 서버 자원 누수를 고치면 → debug 서버의 요청 끝 자원 추적기가 잡는 꼴로 develop NOK·수정 OK sql TC 를 만든다 (#064)
 - 병렬 정렬 병합을 지나야 하는 TC 면 → 파생 표·LIMIT 으로 감싸지 말고 `INSERT … SELECT /*+ PARALLEL */ … ORDER BY` + COUNT·SUM (#121)
