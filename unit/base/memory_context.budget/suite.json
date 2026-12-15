@@ -43,7 +43,8 @@
    "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release 19/19·debug 21/21 PASS. 변이(release): mut_grant_not_counted(받을 때 카운터에 올리지 않음) → B1·B3·B4·B6·B7·B9·B10·B11 FAIL, mut_cached_not_in_s(S 에서 cached 뺌) → B11 FAIL",
    "87208a933 release 20/20 · debug 22/22 PASS (B12 포함)",
    "변이 mut_budget_no_cas(예산 granted 를 CAS 없이 더함, release) 3회: B12 PASS — 읽기와 더하기 사이 창이 좁아 단위로는 못 잡는다. 그 성질은 TLA+ memctx_budget 의 Start 한 걸음(= CAS)과 QueryCapWithWorkers 가 본다",
-   "c6d0c8e3a(CBRD-28848-pool: 은퇴 2a26dfa52 · 반환 데몬 a51186ead · 큰 청크 17916abad · 헤더 자리 주소 거절 c6d0c8e3a): release 20/20 · debug 22/22 PASS; + 변이(release) mut_calloc_always_clears → L2 FAIL(갓 온 페이지가 상주), mut_calloc_never_clears → L2 FAIL(쓰던 블록이 안 지워짐)"
+   "c6d0c8e3a(CBRD-28848-pool: 은퇴 2a26dfa52 · 반환 데몬 a51186ead · 큰 청크 17916abad · 헤더 자리 주소 거절 c6d0c8e3a): release 20/20 · debug 22/22 PASS; + 변이(release) mut_calloc_always_clears → L2 FAIL(갓 온 페이지가 상주), mut_calloc_never_clears → L2 FAIL(쓰던 블록이 안 지워짐)",
+   "3f8136d25(통합 브랜치 e6fc24561 위로 rebase 한 CBRD-28848-pool): release 20/20 · debug 22/22 PASS; mut_calloc_always_clears·mut_calloc_never_clears → L2 FAIL"
   ]
  },
  "mutations": {

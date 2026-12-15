@@ -48,7 +48,8 @@
    "54cf293bd + mut_return_keeps_head.diff(release): T21 FAIL(test.cpp:872~874)",
    "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release 25/25·debug 26/26 PASS. 반환된 런의 헤더를 읽던 검사(kind == NONE)는 슬롯 상태(went_back)로 바꿨다 — 범위가 쥔 자유 런은 접근 권한이 없을 수 있다(T23). 변이: mut_rest_not_carved → T3b FAIL, mut_trim_ignores_held(보유 슬롯을 자유로 봄) → SIGSEGV(rc=-11, T18 에서)",
    "8933f977c(CBRD-28848-be, PR#9229 재설계 백엔드): release 22/22 · debug 23/23 PASS",
-   "c6d0c8e3a(CBRD-28848-pool: 은퇴 2a26dfa52 · 반환 데몬 a51186ead · 큰 청크 17916abad · 헤더 자리 주소 거절 c6d0c8e3a): release 22/22 · debug 23/23 PASS; + mut_large_keeps_header_room(release, c6d0c8e3a) → T3b·T4·T16·T19 FAIL"
+   "c6d0c8e3a(CBRD-28848-pool: 은퇴 2a26dfa52 · 반환 데몬 a51186ead · 큰 청크 17916abad · 헤더 자리 주소 거절 c6d0c8e3a): release 22/22 · debug 23/23 PASS; + mut_large_keeps_header_room(release, c6d0c8e3a) → T3b·T4·T16·T19 FAIL",
+   "3f8136d25(통합 브랜치 e6fc24561 위로 rebase 한 CBRD-28848-pool): release 22/22 · debug 23/23 PASS; mut_large_keeps_header_room → T3b·T4·T16·T19 FAIL"
   ]
  },
  "mutations": {

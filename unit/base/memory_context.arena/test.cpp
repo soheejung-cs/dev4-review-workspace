@@ -24,6 +24,12 @@
  *   AR6 [contract] what the check does not judge: a pointer of an arena that was deleted (its block is nobody's:
  *       in the thread's cache) and an arena's pointer freed on another thread (the head names another thread: its
  *       context is not read) pass as a row value's free does -- nothing done, nothing counted, no check failed
+ *   AR7 [contract] a closed arena's large chunk (memctx_alloc_large (), memctx_calloc_large ()) is a block of a GENERAL
+ *       segment, the chunk at its first byte, whose head says both MEMCTX_HEAD_LARGE and MEMCTX_HEAD_CLOSED: it is
+ *       the arena's memory all the same.  A free of it through db_private_free ()'s path is refused and counted and
+ *       the chunk stays (a debug build stops), with nothing of the block read; a realloc stops a debug build, and in
+ *       a release build never lets the arena's block go; memctx_free_large () -- its operator's own release -- and
+ *       the arena's end are what let it go
  *
  * Real code: memory_context.c (unit under test).  Faked: memctx_get_thread_state () (a thread_local state),
  * memctx_check_failed () (counts and keeps the reason instead of asserting), memctx_debug_log_bypass () (no log).
@@ -396,5 +402,99 @@ TEST_CASE ("AR6 a pointer of a deleted arena, or one freed on another thread, is
   CHECK (memctx_foreign_free_count () == refused);
   CHECK (g_check_failed.load () == checks);
   memctx_delete (window);
+  clean_thread ();
+}
+
+TEST_CASE ("AR7 a closed arena's large chunk is the arena's, though it lies in a GENERAL segment", "[contract]")
+{
+  backend ();
+  MEMCTX *arena = memctx_arena_create (nullptr, "arena", nullptr);
+  REQUIRE (arena != nullptr);
+  const size_t held0 = memctx_mem_allocated (arena, false);
+  const size_t MIB = 1024 * KIB;
+
+  char *big = (char *) memctx_alloc_large (arena, 200 * KIB);
+  char *huge = (char *) memctx_calloc_large (arena, 3 * MIB);
+  REQUIRE ((big != nullptr && huge != nullptr));
+  memset (big, 0x6b, 200 * KIB);
+  /* a block of a GENERAL segment (256 KiB; a segment of 3 MiB), the chunk at its first byte; its head names the
+   * arena and says both what the block is and whose */
+  CHECK_FALSE (memctx_is_row_ptr (big));
+  CHECK_FALSE (memctx_is_row_ptr (huge));
+  CHECK (big == block_start (big));
+  CHECK ((head_word (big) & MEMCTX_HEAD_BITS) == (MEMCTX_HEAD_LARGE | MEMCTX_HEAD_CLOSED));
+  CHECK ((head_word (huge) & MEMCTX_HEAD_BITS) == (MEMCTX_HEAD_LARGE | MEMCTX_HEAD_CLOSED));
+  CHECK ((MEMCTX *) (head_word (big) & ~MEMCTX_HEAD_BITS) == arena);
+  CHECK (memctx_mem_allocated (arena, false) == held0 + 256 * KIB + 3 * MIB);
+  CHECK (memctx_ptr_context (&tl_state, big) == arena);
+
+  /* a free that comes the way db_private_free () sends it: refused and counted, the chunk stays -- and nothing of
+   * the block is read (its pages are unreadable while the frees run) */
+  const uint64_t refused = memctx_foreign_free_count ();
+  const int checks = g_check_failed.load ();
+  REQUIRE (mprotect (big, 256 * KIB, PROT_NONE) == 0);
+  const int routed = memctx_free_routed (&tl_state, big);	/* the inline path of a release build */
+  const bool freed = memctx_free_checked (&tl_state, big);
+  REQUIRE (mprotect (big, 256 * KIB, PROT_READ | PROT_WRITE) == 0);
+  CHECK (routed == 0);
+  CHECK_FALSE (freed);
+  CHECK_FALSE (memctx_free_checked (&tl_state, huge));
+  memctx_free (big);
+  CHECK (memctx_foreign_free_count () == refused + 4);
+#if !defined (NDEBUG)
+  CHECK (g_check_failed.load () == checks + 4);
+  CHECK (g_last_check == FREE_REASON);
+#else
+  CHECK (g_check_failed.load () == checks);
+#endif
+  CHECK (memctx_ptr_context (&tl_state, big) == arena);
+  CHECK (memctx_ptr_context (&tl_state, huge) == arena);
+  CHECK ((unsigned char) big[0] == 0x6b);
+  CHECK ((unsigned char) big[200 * KIB - 1] == 0x6b);
+  CHECK (memctx_mem_allocated (arena, false) == held0 + 256 * KIB + 3 * MIB);
+
+  /* a realloc: a debug build stops there; a release build resizes the value as any other, and the arena's block is
+   * not let go */
+  const int checks2 = g_check_failed.load ();
+  char *same = (char *) memctx_realloc_ptr (big, 250 * KIB);
+  char *moved = (char *) memctx_realloc_ptr (big, 300 * KIB);
+#if !defined (NDEBUG)
+  CHECK (same == nullptr);
+  CHECK (moved == nullptr);
+  CHECK (g_check_failed.load () == checks2 + 2);
+  CHECK (g_last_check == REALLOC_REASON);
+#else
+  CHECK (same == big);		/* fits its block */
+  REQUIRE (moved != nullptr);
+  CHECK (moved != big);
+  CHECK ((unsigned char) moved[200 * KIB - 1] == 0x6b);
+  CHECK (g_check_failed.load () == checks2);
+#endif
+  CHECK (memctx_ptr_context (&tl_state, big) == arena);
+  /* ... nor when its value was moved out of the contexts (memctx_free_moved ()) */
+  const int checks3 = g_check_failed.load ();
+  memctx_free_moved (big);
+#if !defined (NDEBUG)
+  CHECK (g_check_failed.load () == checks3 + 1);
+  CHECK (g_last_check == REALLOC_REASON);
+#else
+  CHECK (g_check_failed.load () == checks3);
+#endif
+  CHECK (memctx_ptr_context (&tl_state, big) == arena);
+  CHECK ((unsigned char) big[0] == 0x6b);
+
+  /* its operator's own release (the GROUP BY merge table's slots): no check fails, nothing is counted */
+  const uint64_t refused2 = memctx_foreign_free_count ();
+  const int checks4 = g_check_failed.load ();
+  const size_t held1 = memctx_mem_allocated (arena, false);
+  memctx_free_large (big);
+  CHECK (memctx_ptr_context (&tl_state, big) == nullptr);
+  CHECK (memctx_mem_allocated (arena, false) == held1 - 256 * KIB);
+  CHECK (memctx_foreign_free_count () == refused2);
+  CHECK (g_check_failed.load () == checks4);
+
+  /* what is left goes with the arena */
+  memctx_arena_delete (arena);
+  CHECK (memctx_ptr_context (&tl_state, huge) == nullptr);
   clean_thread ();
 }

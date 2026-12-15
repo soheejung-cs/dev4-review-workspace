@@ -1,0 +1,12 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -4184,8 +4184,7 @@
+   ctx->reset_slow = true;
+   /* a closed arena's large chunk says so as the arena's own blocks do (memctx_attach_block ()): it is the arena's
+    * memory, and no free or realloc may meet it though it lies in a GENERAL segment */
+-  head->ctx = (MEMCTX *) ((uintptr_t) ctx | MEMCTX_HEAD_LARGE
+-			  | ((ctx->flags & MEMCTX_FLAG_CLOSED) != 0 ? MEMCTX_HEAD_CLOSED : 0));
++  head->ctx = (MEMCTX *) ((uintptr_t) ctx | MEMCTX_HEAD_LARGE);
+   /* the thread last: a free that finds its own thread in the head goes on to the context */
+   MEMCTX_ATOMIC_STORE (&head->owner, ctx->ts);
+ }

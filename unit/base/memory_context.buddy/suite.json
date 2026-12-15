@@ -37,7 +37,8 @@
    "8933f977c + 변이(release): mut_no_merge → 9건 FAIL(B1·B2·B4·B7·B8·B10 …), mut_no_forget → B13 에서 SIGSEGV(rc=-11), mut_owner_kept → B7 에서 SIGSEGV, mut_unmap_held → B2 에서 SIGSEGV",
    "c6d0c8e3a(CBRD-28848-pool: 은퇴 2a26dfa52 · 반환 데몬 a51186ead · 큰 청크 17916abad · 헤더 자리 주소 거절 c6d0c8e3a): release 17/17 · debug 17/17 PASS",
    "c6d0c8e3a + 변이(release): mut_retire_gives_up_addresses → B4·B5·B7·B10·B14·B15 FAIL, mut_low_not_noted → B11~B17 FAIL(저수위가 상주량보다 커져 불변조건 검사기가 잡는다), mut_purge_not_exact → B15 FAIL, mut_thread_trims_beside_task → B16 FAIL, mut_no_retired_cap → B14·B15·B16·B17 FAIL, mut_no_revival → B3·B4 FAIL",
-   "17916abad(수정 전) release: B17 FAIL — 큰 청크의 늦은 free 가 살아 있다고 판정되고(test.cpp memctx_ptr_is_live·memctx_ptr_context), 블록 앞 8바이트가 헤더로 읽혀 free list 에 들어가며, 앞 페이지를 PROT_NONE 으로 두면 SIGSEGV(rc=-11). c6d0c8e3a 에서 PASS"
+   "17916abad(수정 전) release: B17 FAIL — 큰 청크의 늦은 free 가 살아 있다고 판정되고(test.cpp memctx_ptr_is_live·memctx_ptr_context), 블록 앞 8바이트가 헤더로 읽혀 free list 에 들어가며, 앞 페이지를 PROT_NONE 으로 두면 SIGSEGV(rc=-11). c6d0c8e3a 에서 PASS",
+   "3f8136d25(통합 브랜치 e6fc24561(닫힌 아레나) 위로 rebase 한 CBRD-28848-pool: 02f05e8bd(은퇴 ← 2a26dfa52) · e54fc5e6e(반환 데몬 ← a51186ead) · f43bbdb56(큰 청크 ← 17916abad, 닫힌 아레나의 큰 청크에 MEMCTX_HEAD_CLOSED) · 5704aabf7(헤더 자리 주소 거절 ← c6d0c8e3a) · 3f8136d25(주석)): release 17/17 · debug 17/17 PASS; 변이 6개 같은 케이스에서 FAIL(mut_low_not_noted 는 B15·B16·B17)"
   ]
  },
  "mutations": {
