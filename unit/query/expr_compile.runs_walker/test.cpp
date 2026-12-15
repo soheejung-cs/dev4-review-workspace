@@ -7,10 +7,16 @@
  *   contract   a column reads nothing; a linked scalar subquery (TYPE_CONSTANT + xasl), a list (TYPE_LIST_ID + xasl)
  *              and EXISTS over a list run a query; T_RAND anywhere under the arithmetic is a side effect
  *   current    a scalar subquery the block precomputed before the scan opened (status XASL_SUCCESS,
- *              precomp_owner_regu) still counts as running a query -- the walker reads no status
+ *              precomp_owner_regu) still counts as running a query when the walker is not told the block -- the
+ *              walker reads no status
+ *   contract   (develop 2c48c513d, CBRD-28426) told the block, a subquery of that block's aptr_list with
+ *              precomp_owner_regu is only read (expr_block_runs_before_scans ()); not marked, or of another block,
+ *              it still runs a query
  *   F1 defect  a T_CASE / T_IF / T_DECODE / T_PREDICATE node evaluates arith->pred through eval_pred ()
  *              (fetch_arith_ops.c fetch_op_case / fetch_op_predicate); the walker never descends into it, so a
- *              subquery or a side-effect operator inside the predicate is invisible to both questions
+ *              subquery or a side-effect operator inside the predicate is invisible to both questions.
+ *              Closed in develop by the merge of PR#8196 itself (309265e6d, expr_pred_runs (arith->pred, what)):
+ *              these cases FAIL there and are kept as history (suite.json defects_fixed_in).
  *
  * Nothing is executed: the trees are built in memory and only walked.  No extra TU; every external symbol is a
  * weak stub (never reached by the walkers).
@@ -25,9 +31,12 @@
 #include <cstring>
 
 extern bool unitseam_regu_runs_query (const REGU_VARIABLE * regu);
+extern bool unitseam_regu_runs_query_in_block (const REGU_VARIABLE * regu, const XASL_NODE * block);
 extern bool unitseam_regu_runs_side_effect (const REGU_VARIABLE * regu);
 extern bool unitseam_pred_runs_query (const PRED_EXPR * pr);
 extern bool unitseam_pred_runs_side_effect (const PRED_EXPR * pr);
+
+static_assert (sizeof (XASL_NODE) <= 4096, "arena::xasl_mem holds one XASL_NODE per slot");
 
 namespace
 {
@@ -39,7 +48,7 @@ namespace
     PRED_EXPR pred[8];
     QFILE_SORTED_LIST_ID srlist[4];
     XASL_NODE *xasl_dummy[4];
-    char xasl_mem[4][4096];
+    alignas (16) char xasl_mem[8][4096];
     int n_regu = 0, n_arith = 0, n_pred = 0, n_srlist = 0, n_xasl = 0;
 
     arena ()
@@ -164,6 +173,29 @@ TEST_CASE ("current: a precomputed uncorrelated scalar subquery still counts as 
   CHECK (sq->xasl->precomp_owner_regu == sq);
   CHECK (unitseam_regu_runs_query (sq));
   CHECK (unitseam_regu_runs_query (lst));
+}
+
+TEST_CASE ("contract: told the block, a subquery that block runs before its scans open is only read; not marked, "
+	   "or of another block, it runs a query", "[contract]")
+{
+  /* develop 2c48c513d (CBRD-28426): expr_regu_runs () takes the block whose scans evaluate the row and answers no for
+   * a linked subquery on the aptr_list of that block (or of a node of its join) that the compiler marked to run
+   * through its regu (precomp_owner_regu) -- qexec_execute_mainblock_internal () ran it before the scans opened */
+  arena a;
+  REGU_VARIABLE *sq = a.scalar_subquery (XASL_SUCCESS, true);
+  REGU_VARIABLE *unmarked = a.scalar_subquery (XASL_INITIALIZED, false);
+  XASL_NODE *block = a.xasl (XASL_INITIALIZED, NULL);
+  XASL_NODE *scan = a.xasl (XASL_INITIALIZED, NULL);
+  XASL_NODE *other = a.xasl (XASL_INITIALIZED, NULL);
+
+  block->scan_ptr = scan;		/* the subquery hangs under the second node of the block's join */
+  scan->aptr_list = sq->xasl;
+  sq->xasl->next = unmarked->xasl;	/* same aptr_list, but no precomp_owner_regu */
+
+  CHECK_FALSE (unitseam_regu_runs_query_in_block (sq, block));
+  CHECK (unitseam_regu_runs_query_in_block (unmarked, block));
+  CHECK (unitseam_regu_runs_query_in_block (sq, other));	/* another block cannot tell who runs it */
+  CHECK (unitseam_regu_runs_query (sq));	/* no block: as before */
 }
 
 TEST_CASE ("F1 defect: EXISTS inside a CASE predicate is not seen as running a query", "[defect]")

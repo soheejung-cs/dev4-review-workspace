@@ -19,12 +19,13 @@
   "src/object/object_primitive.h"
  ],
  "fakes": "er_set/er_errid/er_clear(코드만 기록), prm_Def(기본값). 그 밖은 실코드: numeric_opfunc.c(대상 TU), db_macro.c, object_primitive.c(mr_data_writeval_numeric·mr_data_readval_numeric — 계약의 기준).",
- "note": "from_disk 는 header[1] 의 precision 을 읽지 않는다 — 호출자 eb_new_col_vec 가 floating NUMERIC 열(precision == DB_DEFAULT_NUMERIC_PRECISION)을 거절하므로 고정 precision 열에서만 쓰인다는 전제. 이 suite 는 고정 (p,s) 값만 쓴다.",
+ "note": "from_disk 는 header[1] 의 precision 을 읽지 않는다 — 호출자 eb_new_col_vec 가 floating NUMERIC 열(precision == DB_DEFAULT_NUMERIC_PRECISION)을 거절하므로 고정 precision 열에서만 쓰인다는 전제. 이 suite 는 고정 (p,s) 값만 쓴다. | 2026-12-15 갱신(develop 2e49476bb, PR#9185 리뷰의 unit_regress 가 compile-error 보고): develop 6f5ac7a9f9(CBRD-28289, #8686)가 고정 NUMERIC 헤더에 값의 자릿수를 싣고 디스크 크기를 자릿수로 정한다(numeric_repr_disk_size_by_value 삭제) — db_make_numeric·numeric_coerce_num_to_num·db_get_numeric_precision_and_scale 에 digits 인자가 생겨 test.cpp 의 fixed() 가 두 형태를 SFINAE 로 고른다. 같은 커밋이 [defect](2^128 이상 39자리 값의 17번째 바이트 손실)를 닫았다 — 6f5ac7a9f9 부터 그 케이스 FAIL = 이력(defects_fixed_in). 계약 4건은 그대로.",
  "origin": {
   "pr": 8196,
   "jira": "CBRD-27361",
   "finding": "계약 suite(리뷰 2026-10-16 G3) — 결함 없음",
   "comment": "https://github.com/CUBRID/cubrid/pull/8196",
   "date": "2026-10-16"
- }
+ },
+ "defects_fixed_in": "6f5ac7a9f9"
 }

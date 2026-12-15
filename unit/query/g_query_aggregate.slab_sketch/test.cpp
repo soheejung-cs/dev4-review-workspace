@@ -5,8 +5,8 @@
  * tuple up to inline_cap bytes -- in one block of the context's fixed-size heap; qdata_free_agg_hentry () gives the
  * key's values back first and then the block (the free-list link overwrites the key header).  The sketch
  * (qdata_key_sketch_*) is a HyperLogLog of 1,024 one-byte registers over the key's full-range hash
- * (qdata_hash_agg_hkey (key, 0xffffffffu)), re-mixed, top 10 bits the register, the run of zeros in the low 22 bits
- * the rank.
+ * (qdata_hash_agg_hkey (key, 0xffffffffu), re-mixed; since develop b4f3293605 qdata_hash_agg_hkey (key), not
+ * re-mixed), top 10 bits the register, the run of zeros in the low 22 bits the rank.
  *
  * Contracts held here (review G group, 2026-10-27):
  *   S1-S5  the slab: a group's key and value share one block, the key sits at value - off_value, the accumulators are
@@ -14,7 +14,7 @@
  *          longer one is a private allocation the release frees, a released block is handed to the next group (LIFO);
  *          what a group costs in private allocations on each path (current numbers, the review's evidence).
  *   K1-K5  the sketch: the rank is clz ((mix << 10) | 0x200) + 1 at register mix >> 22 (a branchless form of the
- *          loop), adding a key again or in another order leaves the registers as they are (so feeding it once per
+ *          loop; mix = the hash itself since b4f3293605), adding a key again or in another order leaves the registers as they are (so feeding it once per
  *          group is the same as once per row), merge is the union, and the estimate of n distinct INTEGER keys hashed
  *          the way the row path hashes them is within 4 standard errors (4 x 1.04 / 32).
  *
@@ -192,11 +192,57 @@ struct int_key
   }
 };
 
-/* lowbias32, the re-mix qdata_key_sketch_add_hashed () applies to the key's hash (a copy: the test predicts the
- * register and rank the function must set) */
+/* the key's full-range hash as the row path computes it, and the re-mix the sketch applies to it -- both changed in
+ * develop b4f3293605 (CBRD-28060, #8525): qdata_hash_agg_hkey (key, ht_size) became qdata_hash_agg_hkey (key)
+ * (64-bit mht_valhash64 () combined and folded to 32 bits), and qdata_key_sketch_add_hashed () stopped re-mixing
+ * (lowbias32) the hash it is given.  The two changes came in one commit, so the arity of qdata_hash_agg_hkey tells
+ * which sketch the revision has; the overloads below pick the form (the other fails substitution). */
+template < typename F >
+static auto
+hkey_call (F f, const void *key, int)->decltype (f (key, 0xffffffffu))
+{
+  return f (key, 0xffffffffu);	/* before b4f3293605: the full range */
+}
+
+template < typename F >
+static auto
+hkey_call (F f, const void *key, long)->decltype (f (key))
+{
+  return f (key);
+}
+
+template < typename F >
+static constexpr auto
+hkey_takes_size (F f, int)->decltype (f (nullptr, 0u), true)
+{
+  return true;
+}
+
+template < typename F >
+static constexpr bool
+hkey_takes_size (F, long)
+{
+  return false;
+}
+
+static unsigned int
+row_hash (const cubquery::aggregate_hash_key * k)
+{
+  return hkey_call (qdata_hash_agg_hkey, k, 0);
+}
+
+/* the sketch re-mixes the hash (lowbias32) before b4f3293605, not after */
+static const bool sketch_remixes = hkey_takes_size (qdata_hash_agg_hkey, 0);
+
+/* the value the sketch reads its register and rank from (a copy of its re-mix, or the hash itself: the test predicts
+ * the register and rank the function must set) */
 static unsigned int
 mix (unsigned int h)
 {
+  if (!sketch_remixes)
+    {
+      return h;
+    }
   h ^= h >> 16;
   h *= 0x7feb352du;
   h ^= h >> 15;
@@ -220,6 +266,10 @@ inv_mul (unsigned int a)
 static unsigned int
 unmix (unsigned int m)
 {
+  if (!sketch_remixes)
+    {
+      return m;
+    }
   m ^= m >> 16;
   m *= inv_mul (0x846ca68bu);
   m ^= (m >> 15) ^ (m >> 30);
@@ -243,7 +293,7 @@ sketch_of_int_keys (unsigned char *regs, long n, long stride, long offset)
     {
       int_key key ((int) (offset + i * stride));
       /* the row path: one full-range hash, the sketch takes it (query_executor.c qexec_hash_gby_agg_tuple ()) */
-      qdata_key_sketch_add_hashed (regs, qdata_hash_agg_hkey (&key.k, 0xffffffffu));
+      qdata_key_sketch_add_hashed (regs, row_hash (&key.k));
     }
   return qdata_key_sketch_estimate (regs);
 }
@@ -382,33 +432,39 @@ TEST_CASE ("S5 current: a group costs no private allocation in the slab; the gen
 }
 
 TEST_CASE ("S6 current layout: one INTEGER key and one aggregate -- the part a row touches (key, value, accumulator) is "
-	   "248 bytes, the block 488 with a 112-byte inline tuple area, not a multiple of 64", "[contract]")
+	   "272 bytes, the block 512 with a 112-byte inline tuple area (a multiple of 64 here only because the key grew to "
+	   "32 bytes); Q1's two keys and eight aggregates make 2296, not a multiple of 64", "[contract]")
 {
+  /* current numbers (develop 2e49476bb).  The review's numbers (2381ce437: key 16 bytes, 248 / 488 and 2272) moved
+   * with the key: aggregate_hash_key took compares (52193efa9, CBRD-27583) and hash (b4f3293605, CBRD-28060), 16 to
+   * 32 bytes, so every offset after it is 16 bytes on and the first tuple area 24 on (alignment) */
   agg_group_slab *slab = qdata_slab_create (NULL, 1, 1, 112);
   REQUIRE (slab != NULL);
   size_t bs, okp, okv, ov, oa, oav, ot;
   int cap;
+  CHECK (sizeof (cubquery::aggregate_hash_key) == 32);
   unitseam_slab_layout (slab, &bs, &okp, &okv, &ov, &oa, &oav, &ot, &cap);
-  CHECK (okp == 16);
-  CHECK (okv == 24);
-  CHECK (ov == 88);
-  CHECK (oa == 168);
-  CHECK (oav == 248);
-  CHECK (ot == 376);
+  CHECK (okp == 32);
+  CHECK (okv == 40);
+  CHECK (ov == 104);
+  CHECK (oa == 192);
+  CHECK (oav == 272);
+  CHECK (ot == 400);
   CHECK (cap == 112);
-  CHECK (bs == 488);
-  CHECK (oa + sizeof (cubxasl::aggregate_accumulator) == 248);
-  CHECK (bs % 64 != 0);
+  CHECK (bs == 512);
+  CHECK (oa + sizeof (cubxasl::aggregate_accumulator) == 272);
+  CHECK (bs % 64 == 0);
   qdata_slab_destroy (NULL, slab);
 
   /* Q1's shape: two keys, eight aggregates */
   slab = qdata_slab_create (NULL, 2, 8, 368);
   REQUIRE (slab != NULL);
   unitseam_slab_layout (slab, &bs, &okp, &okv, &ov, &oa, &oav, &ot, &cap);
-  CHECK (oa == 240);
-  CHECK (oav == 880);
-  CHECK (ot == 1904);
-  CHECK (bs == 2272);
+  CHECK (oa == 264);
+  CHECK (oav == 904);
+  CHECK (ot == 1928);
+  CHECK (bs == 2296);
+  CHECK (bs % 64 != 0);
   qdata_slab_destroy (NULL, slab);
 }
 
@@ -484,12 +540,12 @@ TEST_CASE ("K2 adding a key again, or the keys in another order, leaves the regi
   for (unsigned int key:rows)
     {
       int_key k ((int) key);
-      qdata_key_sketch_add_hashed (per_row, qdata_hash_agg_hkey (&k.k, 0xffffffffu));
+      qdata_key_sketch_add_hashed (per_row, row_hash (&k.k));
     }
   for (size_t i = first_seen.size (); i-- > 0;)	/* the groups' creations, in reverse */
     {
       int_key k ((int) first_seen[i]);
-      qdata_key_sketch_add_hashed (per_group, qdata_hash_agg_hkey (&k.k, 0xffffffffu));
+      qdata_key_sketch_add_hashed (per_group, row_hash (&k.k));
     }
   CHECK (memcmp (per_row, per_group, QDATA_KEY_SKETCH_REGS) == 0);
 }
@@ -505,14 +561,14 @@ TEST_CASE ("K3 merging two sketches gives the sketch of the union (register max)
   for (int i = 0; i < 150000; i++)
     {
       int_key k (i);
-      unsigned int h = qdata_hash_agg_hkey (&k.k, 0xffffffffu);
+      unsigned int h = row_hash (&k.k);
       qdata_key_sketch_add_hashed ((i % 3 == 0) ? a : b, h);	/* overlapping split is not needed: disjoint parts */
       qdata_key_sketch_add_hashed (u, h);
     }
   for (int i = 100000; i < 120000; i++)
     {
       int_key k (i);
-      qdata_key_sketch_add_hashed (a, qdata_hash_agg_hkey (&k.k, 0xffffffffu));	/* and some keys both saw */
+      qdata_key_sketch_add_hashed (a, row_hash (&k.k));	/* and some keys both saw */
     }
   qdata_key_sketch_merge (a, b);
   CHECK (memcmp (a, u, QDATA_KEY_SKETCH_REGS) == 0);
@@ -551,7 +607,7 @@ TEST_CASE ("K5 a key added once more after the registers settled changes nothing
   for (int i = 0; i < 50000; i += 3)
     {
       int_key k (i);
-      qdata_key_sketch_add_hashed (again, qdata_hash_agg_hkey (&k.k, 0xffffffffu));
+      qdata_key_sketch_add_hashed (again, row_hash (&k.k));
     }
   CHECK (memcmp (regs, again, QDATA_KEY_SKETCH_REGS) == 0);
 }

@@ -10,6 +10,12 @@
  * same coefficient, scale and sign.  The avail guard must decline anything shorter than the declared size, and a
  * zero must come out non-negative whatever the sign bit says (numeric_agg_expr_make normalizes).
  *
+ * 2026-12-15: develop 6f5ac7a9f9 (CBRD-28289) writes a fixed NUMERIC by its digits (header[1] = the digits,
+ * numeric_repr_disk_size_by_precision ()), no longer by its value's bytes (numeric_repr_disk_size_by_value () is
+ * gone): the [defect] case below (a 39-digit value past 2^128 losing its 17th byte) FAILs there -- history,
+ * suite.json defects_fixed_in.  db_make_numeric () / numeric_coerce_num_to_num () /
+ * db_get_numeric_precision_and_scale () took a digits argument in the same commit; fixed () picks either form.
+ *
  * Real code: numeric_opfunc.c (unit under test), db_macro.c, object_primitive.c (the writer and the reader the
  * contract is measured against).  Faked: er_set / er_errid / er_clear and prm_Def (as in expr_compile.sum_acc).
  */
@@ -75,6 +81,57 @@ num (const std::string & s)
   return v;
 }
 
+/* develop 6f5ac7a9f9 (CBRD-28289, #8686) carries the digits of a fixed NUMERIC in its header: numeric_coerce_num_to_num ()
+ * gained an out-argument for the digits of the result and db_make_numeric () an argument taking them.  The overloads
+ * pick the form the revision has (the other fails substitution), so the suite builds before and after. */
+template < typename F >
+static auto
+coerce_num_to_num (F f, const DB_VALUE * src, int sp, int ss, int dp, int ds, DB_C_NUMERIC buf, bool *neg,
+		   int *digits, int)->decltype (f (src, sp, ss, dp, ds, buf, neg, digits))
+{
+  return f (src, sp, ss, dp, ds, buf, neg, digits);
+}
+
+template < typename F >
+static auto
+coerce_num_to_num (F f, const DB_VALUE * src, int sp, int ss, int dp, int ds, DB_C_NUMERIC buf, bool *neg,
+		   int *digits, long)->decltype (f (src, sp, ss, dp, ds, buf, neg))
+{
+  *digits = dp;			/* before 6f5ac7a9f9 a fixed value has no digits of its own */
+  return f (src, sp, ss, dp, ds, buf, neg);
+}
+
+template < typename F >
+static auto
+make_fixed_numeric (F f, DB_VALUE * v, DB_C_NUMERIC buf, int p, int sc, bool neg, int digits,
+		    int)->decltype (f (v, buf, p, sc, DB_NUMERIC_BUF_SIZE, neg, digits, false))
+{
+  return f (v, buf, p, sc, DB_NUMERIC_BUF_SIZE, neg, digits, false);
+}
+
+template < typename F >
+static auto
+make_fixed_numeric (F f, DB_VALUE * v, DB_C_NUMERIC buf, int p, int sc, bool neg, int digits,
+		    long)->decltype (f (v, buf, p, sc, DB_NUMERIC_BUF_SIZE, neg, false))
+{
+  (void) digits;
+  return f (v, buf, p, sc, DB_NUMERIC_BUF_SIZE, neg, false);
+}
+
+template < typename F >
+static auto
+prec_and_scale (F f, const DB_VALUE * v, int *p, int *sc, int)->decltype (f (v, p, sc, (int *) NULL, (bool *) NULL))
+{
+  return f (v, p, sc, NULL, NULL);
+}
+
+template < typename F >
+static auto
+prec_and_scale (F f, const DB_VALUE * v, int *p, int *sc, long)->decltype (f (v, p, sc, (bool *) NULL))
+{
+  return f (v, p, sc, NULL);	/* before 6f5ac7a9f9: no digits argument */
+}
+
 /* the same value in a fixed NUMERIC (p, s) domain -- what a column NUMERIC(p, s) stores.  p stays below 40:
  * a domain precision of 40 (DB_DEFAULT_NUMERIC_PRECISION) is what the engine calls a floating NUMERIC
  * (db_get_numeric_precision_and_scale, mr_data_readval_numeric), and the batch declines such a column
@@ -86,11 +143,11 @@ fixed (const std::string & s, int p, int sc)
   REQUIRE (p < DB_DEFAULT_NUMERIC_PRECISION);
   unsigned char buf[DB_NUMERIC_BUF_SIZE];
   bool neg = DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (&f);
-  int fp = 0, fs = 0;
-  db_get_numeric_precision_and_scale (&f, &fp, &fs, NULL);
-  REQUIRE (numeric_coerce_num_to_num (&f, fp, fs, p, sc, buf, &neg) == NO_ERROR);
+  int fp = 0, fs = 0, digits = 0;
+  prec_and_scale (db_get_numeric_precision_and_scale, &f, &fp, &fs, 0);
+  REQUIRE (coerce_num_to_num (numeric_coerce_num_to_num, &f, fp, fs, p, sc, buf, &neg, &digits, 0) == NO_ERROR);
   db_make_null (&v);
-  REQUIRE (db_make_numeric (&v, buf, p, sc, DB_NUMERIC_BUF_SIZE, neg, false) == NO_ERROR);
+  REQUIRE (make_fixed_numeric (db_make_numeric, &v, buf, p, sc, neg, digits, 0) == NO_ERROR);
   return v;
 }
 
