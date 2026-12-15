@@ -34,6 +34,14 @@
  *       its release
  *   T18 [contract] pending runs past 64 MiB go back down to 32 MiB, the oldest first; the trim returns the rest
  *   T19 [contract] the threshold itself still fits a context; usable size of small, large and row values
+ *   T20 [contract] (PR#9229 review, r4924474597) a ROW request within 16 bytes of SIZE_MAX, whose rounding wraps to
+ *       0, is refused (NULL, the bump pointer and the latest allocation unchanged) -- on the release build's inline
+ *       path as on the checked one
+ *   T21 [contract] (PR#9229 review, r4924474585) the slot states tell what an address is without reading it: the
+ *       start of a GENERAL or ROW run a thread holds, the inside of a run, a slot whose run went back to the system
+ *       (its kind stays), a slot never handed out, an address outside the range; a late free of a row value does
+ *       nothing, a late free of a GENERAL address -- or of an address in a slot never handed out, whose memory is
+ *       not even readable -- is refused and counted
  *   D1  [contract] (debug build) double free, a free of a pointer that is no chunk, a context used by another thread,
  *       deleting the current context: each detected; freed GENERAL bytes and rewound ROW bytes are poisoned (0x7f)
  *
@@ -781,6 +789,115 @@ TEST_CASE ("T19 the threshold fits a context, usable size", "[contract]")
   CHECK (memctx_usable_size (x) == 48 + 32);	/* up to the bump pointer: its own 48 bytes and the next 32 */
   memctx_delete (g);
   memctx_thread_trim (&tl_state);
+  clean_thread ();
+}
+
+TEST_CASE ("T20 a row request whose rounding wraps is refused", "[contract]")
+{
+  backend ();
+  MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ROW, nullptr);
+  REQUIRE (r != nullptr);
+  char *first = (char *) memctx_alloc (r, 16);
+  REQUIRE (first != nullptr);
+  char *const bump = r->bump_ptr;
+  char *const last = r->last_alloc;
+  REQUIRE (bump < r->bump_end);
+
+  /* SIZE_MAX - 15 .. SIZE_MAX: rounded up to 16 with one more byte, each wraps to 0 */
+  for (size_t back = 1; back <= 16; back++)
+    {
+      INFO ("size SIZE_MAX - " << back - 1);
+      CHECK (memctx_alloc (r, (size_t) 0 - back) == nullptr);
+      CHECK (r->bump_ptr == bump);
+      CHECK (r->last_alloc == last);
+    }
+  /* the first size that does not wrap is refused for its size */
+  CHECK (memctx_alloc (r, (size_t) 0 - 17) == nullptr);
+  CHECK (r->bump_ptr == bump);
+  /* the context goes on where it was */
+  CHECK ((char *) memctx_alloc (r, 16) == bump);
+  memctx_delete (r);
+  memctx_thread_trim (&tl_state);
+  clean_thread ();
+}
+
+TEST_CASE ("T21 the slot states tell what an address is without reading it", "[contract]")
+{
+  backend ();
+  memctx_thread_final (&tl_state);
+  MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
+  MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ROW, nullptr);
+  REQUIRE ((g && r));
+  void *pg = memctx_alloc (g, 100);
+  void *pr = memctx_alloc (r, 100);
+  void *big = memctx_alloc (g, 100000);	/* a run of two slots */
+  REQUIRE ((pg && pr && big));
+  MEMCTX_BLOCK *gblk = memctx_block_of (pg);
+
+  CHECK (memctx_ptr_slot (pg) == (MEMCTX_GENERAL | MEMCTX_SLOT_HEAD));
+  CHECK (memctx_ptr_slot (pr) == (MEMCTX_ROW | MEMCTX_SLOT_HEAD));
+  CHECK (memctx_ptr_slot (big) == (MEMCTX_GENERAL | MEMCTX_SLOT_HEAD));
+  CHECK (memctx_ptr_slot ((char *) memctx_block_of (big) + MEMCTX_SLOT_SIZE) == MEMCTX_GENERAL);	/* inside the run */
+  CHECK (memctx_is_row_ptr (pr));
+  CHECK_FALSE (memctx_is_row_ptr (pg));
+  int local = 0;
+  CHECK (memctx_ptr_slot (&local) == MEMCTX_SLOT_OUTSIDE);
+  CHECK (memctx_ptr_slot (nullptr) == MEMCTX_SLOT_OUTSIDE);
+  CHECK (memctx_ptr_slot (memctx_Range_end) == MEMCTX_SLOT_OUTSIDE);
+
+  /* the header's words a free compares: the holding thread, the holding context's epoch */
+  CHECK (memctx_block_thread (gblk) == &tl_state);
+  CHECK (gblk->epoch == g->epoch);
+  CHECK (memctx_block_of (pr)->epoch == r->epoch);
+  CHECK (memctx_ptr_is_live (&tl_state, pg));
+  CHECK (memctx_ptr_is_live (&tl_state, pr));
+
+  /* a reset gives the context a new epoch, and the block it keeps follows */
+  const uint32_t epoch = g->epoch;
+  memctx_reset (g);
+  CHECK (g->epoch != epoch);
+  CHECK (gblk->epoch == g->epoch);
+  CHECK (memctx_block_thread (gblk) == &tl_state);
+  CHECK_FALSE (memctx_ptr_is_live (&tl_state, pg));	/* a chunk of the older epoch */
+
+  /* released: no thread holds the blocks; a slot keeps its kind whatever becomes of its run */
+  memctx_delete (g);
+  memctx_delete (r);
+  CHECK (memctx_block_thread (gblk) == nullptr);
+  CHECK ((memctx_ptr_slot (pg) & MEMCTX_SLOT_KIND_MASK) == MEMCTX_GENERAL);
+  CHECK ((memctx_ptr_slot (pr) & MEMCTX_SLOT_KIND_MASK) == MEMCTX_ROW);
+
+  /* back to the system: the slots start no run, their kind stays */
+  memctx_thread_final (&tl_state);
+  CHECK (memctx_ptr_slot (pg) == MEMCTX_GENERAL);
+  CHECK (memctx_ptr_slot (pr) == MEMCTX_ROW);
+  CHECK (memctx_ptr_slot (big) == MEMCTX_GENERAL);
+  CHECK (memctx_is_row_ptr (pr));
+  CHECK_FALSE (memctx_ptr_is_live (&tl_state, pg));
+  CHECK_FALSE (memctx_ptr_is_live (&tl_state, pr));
+
+  /* a late free of the row value does nothing; of the GENERAL addresses it is refused and counted */
+  const uint64_t refused = memctx_foreign_free_count ();
+  memctx_free (pr);
+  CHECK_FALSE (memctx_free_checked (&tl_state, pr));
+  CHECK (memctx_foreign_free_count () == refused);
+  CHECK_FALSE (memctx_free_checked (&tl_state, pg));
+  memctx_free (big);
+  CHECK (memctx_foreign_free_count () == refused + 2);
+
+  /* an address in a slot the range never handed out: nothing there is readable, and nothing is read */
+  char *never = memctx_Range_end - MEMCTX_SLOT_SIZE + 128;
+  if (memctx_ptr_slot (never) == 0)
+    {
+      CHECK_FALSE (memctx_is_row_ptr (never));
+      CHECK_FALSE (memctx_ptr_is_live (&tl_state, never));
+      CHECK_FALSE (memctx_free_checked (&tl_state, never));
+      CHECK (memctx_foreign_free_count () == refused + 3);
+    }
+  else
+    {
+      WARN ("the last slot of the range was handed out: the never-handed-out check is skipped");
+    }
   clean_thread ();
 }
 

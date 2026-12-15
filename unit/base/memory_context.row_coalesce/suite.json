@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 1단계 결함 D1(TLA+ backend_latefree) — 범위가 소진되면 ROW 런은 병합하지 않는다: GENERAL·ROW 1슬롯 런으로 64MiB 범위를 다 쓰고 모두 반환(캐시 0·trim) 뒤 2슬롯 ROW 값은 옛 ROW 첫 슬롯을 안쪽에 품지 않음(또는 거절), 그 값을 0x01 로 채워도 옛 행 값의 슬롯 헤더는 ROW/0 이고 늦은 해제는 무동작; 2슬롯 GENERAL 청크는 GENERAL 병합으로 받음",
+ "name": "CBRD-28848 1단계 결함 D1(TLA+ backend_latefree) — 범위가 소진되면 ROW 런은 병합하지 않는다: GENERAL·ROW 1슬롯 런으로 64MiB 범위를 다 쓰고 모두 반환(캐시 0·trim) 뒤 2슬롯 ROW 값은 옛 ROW 첫 슬롯을 안쪽에 품지 않음(또는 거절), 그 값을 0x01 로 채워도 옛 행 값의 슬롯 헤더는 ROW/0 이고 늦은 해제는 무동작; 2슬롯 GENERAL 청크는 GENERAL 병합으로 받음 + C3(PR#9229 리뷰 r4924474585): 병합된 2슬롯 GENERAL 런이 품은 옛 1슬롯 런의 주소 — 새 청크를 0x01 로 채워도 늦은 free·is_live·realloc 은 슬롯 상태만 보고 거절·집계, 새 청크 바이트 불변",
  "file": "src/base/memory_context.c",
  "mode": "server",
  "seams": [
@@ -12,8 +12,9 @@
  "extra": [],
  "requires": [
   "memctx_coalesce",
-  "memctx_thread_trim",
-  "memctx_initialize_backend"
+  "memctx_initialize_backend",
+  "memctx_ptr_slot",
+  "memctx_thread_trim"
  ],
  "watch": [
   "src/base/memory_context.h"
@@ -27,7 +28,9 @@
   "date": "2026-12-12",
   "verified": [
    "c6dd9eab9 release·debug 빌드 트리 플래그: C1·C2 2/2 PASS",
-   "3ca889a4b(수정 전) release·debug: C1 FAIL(옛 ROW 첫 슬롯이 새 ROW 런 안쪽, 헤더가 GENERAL 로 읽힘), C2 PASS"
+   "3ca889a4b(수정 전) release·debug: C1 FAIL(옛 ROW 첫 슬롯이 새 ROW 런 안쪽, 헤더가 GENERAL 로 읽힘), C2 PASS",
+   "54cf293bd(CBRD-28848-fix, PR#9229 리뷰 대응 묶음 1) release·debug: C1~C3 3/3 PASS",
+   "09b45889b(수정 전)에는 C3 가 컴파일되지 않는다(memctx_ptr_slot 없음) — 수정 전 코드는 그 주소의 슬롯 시작을 블록 머리로 읽어 kind=1, owner=0x0101… 을 따라간다(정적 확인)"
   ]
  }
 }

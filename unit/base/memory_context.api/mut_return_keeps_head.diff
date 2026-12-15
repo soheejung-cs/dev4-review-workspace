@@ -1,0 +1,12 @@
+diff --git a/src/base/memory_context.c b/src/base/memory_context.c
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -851,8 +851,6 @@
+       assert (runs[i]->kind == MEMCTX_GENERAL || runs[i]->kind == MEMCTX_ROW);
+       kind[i] = runs[i]->kind;
+       nslots[i] = runs[i]->nslots;
+-      /* the calling thread holds the run alone until it is pushed below */
+-      memctx_slot_set (memctx_slot_of (runs[i]), kind[i]);
+     }
+ #if !defined (WINDOWS)
+   for (i = 0; i < n; i = j)

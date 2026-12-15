@@ -17,6 +17,9 @@
  *       of it frees the new chunk -- as a late free into a cleared private heap did
  *   Q4  [contract] another thread's free and realloc of a context's chunk do nothing (pthread), counted; the owner then
  *       frees it
+ *   Q4b [contract] (PR#9229 review, r4924474575) a free, a liveness test and a realloc on another thread never read
+ *       the owner's MEMCTX: with the context's storage made unreadable (as its owner's stack frame may be gone) they
+ *       are refused by the thread the block header names, counted, without a fault
  *   Q5  [contract] memctx_request_context=no: a bracket leaves base NULL (the private heap), the depth still counts
  *   Q6  [contract] memctx_thread_release () (retire): the request context deleted, every kept and pending run back to
  *       the system, the thread holds nothing and its counts are flushed; the next bracket makes a new one
@@ -44,6 +47,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <sys/mman.h>
+#include <unistd.h>
 
 /* ---- fakes ---- */
 static thread_local MEMCTX_THREAD tl_state;
@@ -324,6 +330,68 @@ TEST_CASE ("Q4 another thread's free and realloc do nothing, counted", "[contrac
   CHECK (memctx_free_checked (&tl_state, big));
   CHECK (memctx_mem_allocated (req, false) < held);
   CHECK (memctx_request_end (nullptr));
+  clean_thread ();
+}
+
+TEST_CASE ("Q4b a free on another thread never reads the owner's MEMCTX", "[contract]")
+{
+  backend ();
+  clean_thread ();
+
+  /* the context's storage in a page of its own, standing for a context on its owner's stack
+   * (qexec_execute_query ()'s): this thread makes the page unreadable before it frees */
+  const size_t page = (size_t) sysconf (_SC_PAGESIZE);
+  REQUIRE (sizeof (MEMCTX) <= page);
+  void *mem = mmap (nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  REQUIRE (mem != MAP_FAILED);
+  MEMCTX *ctx = (MEMCTX *) mem;
+
+  std::atomic<int> step {0};
+  void *p = nullptr, *big = nullptr;
+  bool made = false;
+  std::thread owner ([&] ()
+  {
+    made = (memctx_init (ctx, nullptr, "owner", MEMCTX_GENERAL, nullptr) == NO_ERROR);
+    if (made)
+      {
+	p = memctx_alloc (ctx, 500);
+	big = memctx_alloc (ctx, 100 * 1024);
+      }
+    step = 1;
+    while (step != 2)
+      {
+	std::this_thread::yield ();
+      }
+    if (made)
+      {
+	memctx_delete (ctx);
+      }
+    memctx_thread_release (&tl_state);
+  });
+  while (step != 1)
+    {
+      std::this_thread::yield ();
+    }
+  const bool ready = made && p != nullptr && big != nullptr;
+  if (ready)
+    {
+      REQUIRE (mprotect (mem, page, PROT_NONE) == 0);
+      const uint64_t refused = memctx_foreign_free_count ();
+      CHECK_FALSE (memctx_ptr_is_live (&tl_state, p));
+      CHECK_FALSE (memctx_ptr_is_live (&tl_state, big));
+      CHECK_FALSE (memctx_free_checked (&tl_state, p));
+      CHECK_FALSE (memctx_free_checked (&tl_state, big));
+      CHECK (memctx_realloc_ptr (p, 4000) == nullptr);
+      CHECK (memctx_foreign_free_count () == refused + 3);
+      /* what the header tells another thread: the owner's thread state, by value */
+      CHECK (memctx_block_thread (memctx_block_of (p)) != nullptr);
+      CHECK (memctx_block_thread (memctx_block_of (p)) != &tl_state);
+      REQUIRE (mprotect (mem, page, PROT_READ | PROT_WRITE) == 0);
+    }
+  step = 2;
+  owner.join ();
+  CHECK (ready);
+  munmap (mem, page);
   clean_thread ();
 }
 
