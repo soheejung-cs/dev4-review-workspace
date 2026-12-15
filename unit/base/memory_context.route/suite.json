@@ -35,7 +35,8 @@
    "caf16bbc0 release 빌드 트리 플래그: R1~R3 3/3 PASS",
    "caf16bbc0 debug 빌드 트리 플래그: R1~R3 3/3 PASS",
    "caf16bbc0 + mut_no_refusal.diff(release): R1·R2 FAIL",
-   "807ca9173(memory_alloc.c 는 지금과 같음) + mut_realloc_no_move.diff: R2 FAIL"
+   "807ca9173(memory_alloc.c 는 지금과 같음) + mut_realloc_no_move.diff: R2 FAIL",
+   "8933f977c(재설계 백엔드): release 3/3 · debug 3/3 PASS — 1 MiB 요청은 전용 세그먼트(1 MiB + 1 페이지)"
   ]
  }
 }

@@ -21,8 +21,8 @@
  *       the owner's MEMCTX: with the context's storage made unreadable (as its owner's stack frame may be gone) they
  *       are refused by the thread the block header names, counted, without a fault
  *   Q5  [contract] memctx_request_context=no: a bracket leaves base NULL (the private heap), the depth still counts
- *   Q6  [contract] memctx_thread_release () (retire): the request context deleted, every kept and pending run back to
- *       the system, the thread holds nothing and its counts are flushed; the next bracket makes a new one
+ *   Q6  [contract] memctx_thread_release () (retire): the request context deleted, every kept block to the pool, the
+ *       thread holds nothing and its counts are flushed; the next bracket makes a new one
  *   Q7  [contract] (PR#9229 review, item 15) memctx_request_max_chunk is gone: the request context serves what any
  *       context serves, up to memctx_bypass_size
  *   Q8  [contract] memctx_init_lazy (): unused it is no context (no block, not counted, serial 0) and its delete does
@@ -31,14 +31,14 @@
  *       hierarchy's mount: v2 memory.max ("max" reads no limit) and v1 memory.limit_in_bytes on a tree of the test's
  *       own -- a limited slice above an unlimited service, a missing group skipped, a mount made of a subtree (the
  *       container's top), a group outside the mount
- *   Q9  [contract] the conf-based reservation: base = min (RAM, cgroup) - data - log buffers; reserve = max (base,
- *       2 x explicit L) in [1 GB, 1 TB], rounded up to 4 MiB; explicit reserve overrides; L = max (base / 2, 64 MB)
+ *   Q9  [contract] the conf-based limit: base = min (RAM, cgroup) - data - log buffers; L = max (base / 2, 64 MB)
+ *       (the address range reserved from the same base is gone with the redesigned backend)
  *   D2  [contract] (debug) a bracket's chunks are counted live and the reset zeroes the count; a window left switched
  *       at the end of a request and a bracket ended twice are reported
  *
  * Real code: memory_context.c (unit under test).  Faked: memctx_get_thread_state () (a thread_local state),
- * memctx_check_failed () (counts), memctx_debug_log_bypass () (no log).  The range is reserved once for the process
- * (256 MiB, thread cache 256 KiB, bypass 1 MiB, request context on); hooks.cpp flips the request switch.
+ * memctx_check_failed () (counts), memctx_debug_log_bypass () (no log).  The backend is set up once for the process
+ * (thread cache 256 KiB, bypass 1 MiB, request context on); hooks.cpp flips the request switch.
  */
 #include "catch.hpp"
 
@@ -87,14 +87,13 @@ void memctx_hook_set_request_enabled (bool on);
 bool memctx_hook_request_enabled (void);
 UINT64 memctx_hook_cgroup_limit_under (const char *mount, const char *mount_root, const char *group, const char *file);
 
-static const size_t RESERVE = (size_t) 256 * 1024 * 1024;
 static const size_t CACHE_CAP = (size_t) 256 * 1024;
 static const size_t BYPASS = (size_t) 1024 * 1024;
 
 static void
 backend ()
 {
-  static const MEMCTX_CONFIG config = { true, RESERVE, CACHE_CAP, BYPASS, true };
+  static const MEMCTX_CONFIG config = { true, CACHE_CAP, BYPASS, true };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
     memctx_hook_set_request_enabled (true);
@@ -158,7 +157,7 @@ TEST_CASE ("Q1 a bracket makes the request context the base, its end resets it",
   void *large = memctx_alloc (tl_state.current, 200 * 1024);
   REQUIRE (large != nullptr);
   CHECK (header_of (large)->epoch == epoch1);
-  CHECK (memctx_mem_allocated (req, false) > MEMCTX_SLOT_SIZE);
+  CHECK (memctx_mem_allocated (req, false) > MEMCTX_ORDER_BYTES (MEMCTX_MIN_ORDER));
   /* a freed chunk goes to the free list (the owner, the epoch) */
   CHECK (memctx_free_checked (&tl_state, ptrs[0]));
 
@@ -169,13 +168,14 @@ TEST_CASE ("Q1 a bracket makes the request context the base, its end resets it",
   CHECK (tl_state.request == req);
   CHECK (req->epoch != epoch1);
   /* only the first block (holding the context) is kept */
-  CHECK (memctx_mem_allocated (req, false) == MEMCTX_SLOT_SIZE);
+  CHECK (memctx_mem_allocated (req, false) == MEMCTX_ORDER_BYTES (MEMCTX_MIN_ORDER));
   for (int c = 0; c < MEMCTX_NUM_CLASSES; c++)
     {
       CHECK (req->freelist[c] == nullptr);
     }
-  /* the trim ran: nothing pending, the counts flushed */
-  CHECK (tl_state.pending_bytes == 0);
+  /* the trim ran: the thread keeps no more than its cap, the counts flushed */
+  CHECK (tl_state.cached_bytes <= CACHE_CAP);
+  CHECK_FALSE (tl_state.pool_dirty);
   CHECK (tl_state.delta_in_use == 0);
 
   /* the next bracket takes the same context back */
@@ -205,7 +205,7 @@ TEST_CASE ("Q2 a nested bracket only counts; the outermost end resets", "[contra
   CHECK (tl_state.base == req);
   char *inner = (char *) memctx_alloc (tl_state.current, 200);
   REQUIRE (inner != nullptr);
-  CHECK (memctx_block_of (inner)->owner == req);
+  CHECK (memctx_ptr_context (&tl_state, inner) == req);
   CHECK_FALSE (memctx_request_end (nullptr));	/* the inner end: no reset */
   CHECK (tl_state.depth == 1);
   CHECK (tl_state.base == req);
@@ -328,7 +328,7 @@ TEST_CASE ("Q4 another thread's free and realloc do nothing, counted", "[contrac
   CHECK (memctx_foreign_free_count () == refused + 3);
   CHECK (freelist_length (req, cls) == 0);
   CHECK (memctx_mem_allocated (req, false) == held);	/* the large chunk's block still the owner's */
-  CHECK (memctx_block_of (big)->owner == req);
+  CHECK (memctx_ptr_context (&tl_state, big) == req);
 
   /* the owner frees them */
   CHECK (memctx_free_checked (&tl_state, p));
@@ -389,9 +389,13 @@ TEST_CASE ("Q4b a free on another thread never reads the owner's MEMCTX", "[cont
       CHECK_FALSE (memctx_free_checked (&tl_state, big));
       CHECK (memctx_realloc_ptr (p, 4000) == nullptr);
       CHECK (memctx_foreign_free_count () == refused + 3);
-      /* what the header tells another thread: the owner's thread state, by value */
-      CHECK (memctx_block_thread (memctx_block_of (p)) != nullptr);
-      CHECK (memctx_block_thread (memctx_block_of (p)) != &tl_state);
+      /* what the block's head tells another thread: the owner's thread state, by value */
+      {
+	MEMCTX_UNIT *unit = memctx_unit_of (p);
+	const MEMCTX_HEAD *head = memctx_unit_head (unit, p, memctx_unit_page (unit, p));
+	CHECK (MEMCTX_ATOMIC_LOAD (&head->owner) != nullptr);
+	CHECK (MEMCTX_ATOMIC_LOAD (&head->owner) != &tl_state);
+      }
       REQUIRE (mprotect (mem, page, PROT_READ | PROT_WRITE) == 0);
     }
   step = 2;
@@ -423,13 +427,11 @@ TEST_CASE ("Q5 memctx_request_context=no keeps the private heap", "[contract]")
   clean_thread ();
 }
 
-TEST_CASE ("Q6 a retired entry gives its request context and its runs back", "[contract]")
+TEST_CASE ("Q6 a retired entry gives its request context and its blocks back", "[contract]")
 {
   backend ();
   clean_thread ();
-  const size_t cached_before = memctx_server_mem_cached ();
-
-  /* a request that took many blocks: the kept cache fills, the rest goes back at the end (trim) */
+  /* a request that took many blocks: the kept cache fills, the rest goes to the pool as it is released */
   memctx_request_begin (nullptr);
   for (int i = 0; i < 40; i++)
     {
@@ -439,23 +441,28 @@ TEST_CASE ("Q6 a retired entry gives its request context and its runs back", "[c
   CHECK (tl_state.request != nullptr);
   CHECK (tl_state.cached_bytes > 0);
   CHECK (tl_state.cached_bytes <= CACHE_CAP);
-  CHECK (tl_state.pending_bytes == 0);
   CHECK (tl_state.live_contexts == 1);
 
   memctx_thread_release (&tl_state);
   CHECK (tl_state.request == nullptr);
   CHECK (tl_state.cached_bytes == 0);
-  CHECK (tl_state.pending_bytes == 0);
   CHECK (tl_state.mem_allocated == 0);
   CHECK (tl_state.live_contexts == 0);
   CHECK (tl_state.delta_in_use == 0);
   CHECK (tl_state.delta_cached == 0);
-  CHECK (memctx_server_mem_cached () == cached_before);
+  /* nothing is the thread's any more: what the server still counts outside contexts is free in the pool, its pages
+   * the server's until a trim gives back what is past the pool's allowance */
+  {
+    MEMCTX_POOL_STATS pool;
+    memctx_pool_stats (&pool);
+    CHECK (memctx_server_mem_cached () == pool.resident_bytes);
+    CHECK (pool.mapped_bytes == pool.free_bytes);
+  }
   for (int k = 0; k < MEMCTX_CACHE_KINDS; k++)
     {
-      for (int b = 0; b < MEMCTX_CACHE_MAX_RUN; b++)
+      for (int o = 0; o <= MEMCTX_MAX_ORDER; o++)
 	{
-	  CHECK (tl_state.cache[k][b] == nullptr);
+	  CHECK (tl_state.cache[k][o] == nullptr);
 	}
     }
 
@@ -525,7 +532,7 @@ TEST_CASE ("Q8 a lazy context is set up at its first use", "[contract]")
   REQUIRE (memctx_init_lazy (&lazy3, "exec", MEMCTX_GENERAL, nullptr) == NO_ERROR);
   void *p = memctx_alloc (&lazy3, 64);
   REQUIRE (p != nullptr);
-  CHECK (memctx_block_of (p)->owner == &lazy3);
+  CHECK (memctx_ptr_context (&tl_state, p) == &lazy3);
   CHECK (lazy3.serial != 0);
   CHECK (tl_state.live_contexts == live + 1);
   memctx_delete (&lazy3);
@@ -534,7 +541,7 @@ TEST_CASE ("Q8 a lazy context is set up at its first use", "[contract]")
   clean_thread ();
 }
 
-TEST_CASE ("Q9 the reservation and L from the conf", "[contract]")
+TEST_CASE ("Q9 the base and L from the conf", "[contract]")
 {
   const uint64_t GB = (uint64_t) 1024 * 1024 * 1024;
   const uint64_t MB = (uint64_t) 1024 * 1024;
@@ -548,21 +555,6 @@ TEST_CASE ("Q9 the reservation and L from the conf", "[contract]")
   /* the buffers take it all: 0 */
   CHECK (memctx_memory_base (8 * GB, 0, 16 * GB, 0) == 0);
   CHECK (memctx_memory_base (8 * GB, 0, 7 * GB, 2 * GB) == 0);
-
-  /* the reservation: the base, floored at 1 GB, capped at 1 TB, rounded up to 4 MiB */
-  CHECK (memctx_reserve_compute (47 * GB, 0, 0) == 47 * GB);
-  CHECK (memctx_reserve_compute (0, 0, 0) == 1 * GB);	/* data buffer above the base: the floor */
-  CHECK (memctx_reserve_compute (300 * MB, 0, 0) == 1 * GB);
-  CHECK (memctx_reserve_compute (4 * TB, 0, 0) == 1 * TB);
-  CHECK (memctx_reserve_compute (10 * GB + 1, 0, 0) == 10 * GB + 4 * MB);
-  /* an explicit L: twice it when larger than the base */
-  CHECK (memctx_reserve_compute (10 * GB, 8 * GB, 0) == 16 * GB);
-  CHECK (memctx_reserve_compute (40 * GB, 8 * GB, 0) == 40 * GB);
-  CHECK (memctx_reserve_compute (10 * GB, 900 * GB, 0) == 1 * TB);
-  CHECK (memctx_reserve_compute (10 * GB, 64 * TB, 0) == 1 * TB);
-  /* an explicit reserve overrides, as it is */
-  CHECK (memctx_reserve_compute (47 * GB, 8 * GB, 64 * MB) == 64 * MB);
-  CHECK (memctx_reserve_compute (0, 0, 2 * TB) == 2 * TB);
 
     /* the automatic L: half of the same base whatever the base is (review r4924474616: a 1 GB floor left a small
    * container with an L above its memory), 64 MB at least and never 0 */

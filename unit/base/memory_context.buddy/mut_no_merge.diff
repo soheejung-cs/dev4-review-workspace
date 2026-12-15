@@ -1,0 +1,13 @@
+diff --git a/src/base/memory_context.c b/src/base/memory_context.c
+index 70078f1e6..b3c96ac1c 100644
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -806,7 +806,7 @@ memctx_buddy_free (MEMCTX_UNIT * unit, int index, int order, bool kept)
+       int low_state, high_state, high;
+ 
+       /* a free block's first page carries its order, its other pages 0: only a free buddy of this very order */
+-      if ((buddy_page & MEMCTX_PAGE_ORDER_MASK) != order || buddy_state < MEMCTX_PAGE_FREE
++      if (true || (buddy_page & MEMCTX_PAGE_ORDER_MASK) != order || buddy_state < MEMCTX_PAGE_FREE
+ 	  || buddy_state > MEMCTX_PAGE_RETURNED)
+ 	{
+ 	  break;

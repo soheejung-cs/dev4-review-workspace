@@ -45,8 +45,9 @@
  *   B10 [contract] no double count: reserve within the grant, shrink, memctx_grant_in_context and release each move
  *       the thread's exact sum to max (bytes - in_context, reserved) of the grant, never to bytes + reserved; a
  *       shrink gives the difference back at once; a grant not held moves nothing
- *   B11 [contract] the runs a thread keeps count in S (review r4924474659): blocks released into the cache and the
- *       pending list leave S where it was, the trim takes the pending ones out and leaves the kept ones in
+ *   B11 [contract] the blocks kept outside contexts count in S (review r4924474659): blocks released into the
+ *       thread's cache and into the pool leave S where it was, the trim takes out what the pool gives back to the
+ *       system and leaves the rest in
  *   L1 [contract] large chunk: 16 byte aligned, outside the range, counted in the context, the thread and the
  *       server; memctx_free_large gives it back
  *   L2 [contract] calloc_large is zeroed (2 MiB); a chunk of no context is plain (no count anywhere)
@@ -116,7 +117,7 @@ static const uint64_t GIB = (uint64_t) 1024 * 1024 * 1024;
 static void
 backend ()
 {
-  static const MEMCTX_CONFIG config = { true, (size_t) 256 * MIB, (size_t) 256 * 1024, MIB };
+  static const MEMCTX_CONFIG config = { true, (size_t) 256 * 1024, MIB };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
   REQUIRE (memctx_is_enabled ());
@@ -860,35 +861,40 @@ TEST_CASE ("B10 a grant and what its operator reports count once", "[contract]")
   CHECK (memctx_hook_server_reserved_raw () == raw0);
 }
 
-TEST_CASE ("B11 the runs a thread keeps count in the server's work memory", "[contract]")
+TEST_CASE ("B11 the blocks kept outside contexts count in the server's work memory", "[contract]")
 {
   backend ();
   g_limit = 1024 * GIB;
   flush ();
   const uint64_t s0 = memctx_server_work_mem ();
-  const size_t cached0 = tl_state.cached_bytes;
+  MEMCTX_POOL_STATS pool0, pool1;
+  memctx_pool_stats (&pool0);
+  /* what the thread and the pool have free with its pages: already in S, and taken before fresh memory */
+  const int64_t idle0 = (int64_t) (tl_state.cached_bytes + pool0.resident_bytes);
   MEMCTX *ctx = memctx_create (nullptr, "B11", MEMCTX_ROW, nullptr);
   REQUIRE (ctx != nullptr);
 
-  /* 2 MiB of row blocks: past the thread's cache (256 KiB here), so most of them go pending at the reset */
+  /* 2 MiB of row blocks: past the thread's cache (256 KiB here), so most of them go to the pool at the reset */
   for (int i = 0; i < 2048; i++)
     {
       REQUIRE (memctx_alloc (ctx, 1024) != nullptr);
     }
   const uint64_t s_full = memctx_server_work_mem ();
-  CHECK (s_full >= s0 + 2 * MIB - cached0);
+  CHECK ((int64_t) s_full >= (int64_t) s0 + (int64_t) (2 * MIB) - idle0);
+  CHECK (s_full >= s0);
   memctx_reset (ctx);
-  CHECK (tl_state.pending_bytes >= MIB);
-  /* released by the context, still the thread's: S did not move (before: it fell by what went to the cache) */
+  CHECK (tl_state.cached_bytes <= (size_t) 256 * 1024);
+  /* released by the context, still the server's -- the thread's, or free in the pool: S did not move (before: it
+   * fell by what went to the cache) */
   CHECK (memctx_server_work_mem () == s_full);
   memctx_delete (ctx);
   CHECK (memctx_server_work_mem () == s_full);
-  const size_t pending = tl_state.pending_bytes;
-  /* the trim gives the pending runs back to the system: out of S; the kept ones stay in */
+  /* the trim gives back what the pool keeps past its allowance: that much leaves S, the rest stays in */
+  memctx_pool_stats (&pool0);
   memctx_thread_trim (&tl_state);
-  CHECK (tl_state.pending_bytes == 0);
-  CHECK (memctx_server_work_mem () == s_full - pending);
-  CHECK (memctx_server_work_mem () >= s0 - cached0 + tl_state.cached_bytes);
+  memctx_pool_stats (&pool1);
+  CHECK (pool1.resident_bytes <= pool0.resident_bytes);
+  CHECK (memctx_server_work_mem () == s_full - (pool0.resident_bytes - pool1.resident_bytes));
   CHECK (memctx_hook_server_cached_raw () >= (INT64) tl_state.cached_bytes);
 }
 

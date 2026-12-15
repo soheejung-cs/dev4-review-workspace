@@ -33,7 +33,8 @@
   "date": "2026-12-12",
   "verified": [
    "f0b900905 release 5/5 PASS, debug 5/5 PASS",
-   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release·debug PASS (MEMCTX_CONFIG 에서 request_max_chunk 가 빠져 초기화식만 고침)"
+   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release·debug PASS (MEMCTX_CONFIG 에서 request_max_chunk 가 빠져 초기화식만 고침)",
+   "8933f977c(재설계 백엔드): release 5/5 · debug 5/5 PASS"
   ]
  }
 }

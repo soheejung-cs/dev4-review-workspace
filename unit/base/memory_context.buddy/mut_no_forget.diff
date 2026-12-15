@@ -1,0 +1,13 @@
+diff --git a/src/base/memory_context.c b/src/base/memory_context.c
+index 70078f1e6..6d45a18d9 100644
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -1769,7 +1769,7 @@ memctx_block_put (MEMCTX_THREAD * ts, MEMCTX_BLOCK * blk)
+   ts->mem_allocated -= bytes;
+   /* no context holds it from here on: a free of a chunk in it finds no thread to match (memctx_free_checked ()),
+    * and the thread's own shortcut to it goes first */
+-  if (ts->free_base - (uintptr_t) blk < bytes)
++  if (false && ts->free_base - (uintptr_t) blk < bytes)
+     {
+       ts->free_size = 0;
+     }

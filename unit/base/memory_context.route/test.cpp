@@ -17,7 +17,7 @@
  * Real code: memory_context.c (unit under test, SA: one process-wide thread state), memory_alloc.c, lea_heap.c
  * (+ malloc_2_8_3.c).  Faked: db_is_utility_thread () (false), db_on_server (1: the server side of SA),
  * memctx_check_failed () (counts), memctx_debug_log_bypass () (no log), prm_Def (use_system_malloc no, which a debug
- * build's hl_register_lea_heap () reads).  The range is reserved once: 64 MiB, thread
+ * build's hl_register_lea_heap () reads).  The backend is set up once: thread
  * cache 256 KiB, bypass 1 MiB (the default).
  */
 #include "catch.hpp"
@@ -73,7 +73,7 @@ static const size_t BYPASS = (size_t) 1024 * 1024;
 static void
 setup ()
 {
-  static const MEMCTX_CONFIG config = { true, (size_t) 64 << 20, (size_t) 256 << 10, BYPASS };
+  static const MEMCTX_CONFIG config = { true, (size_t) 256 << 10, BYPASS };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
   if (private_heap_id == 0)
@@ -82,6 +82,13 @@ setup ()
     }
   REQUIRE (private_heap_id != 0);
   REQUIRE (memctx_Sa_thread.current == nullptr);
+}
+
+/* the context that holds a pointer on this thread, NULL when none does (told from the page map and the block's head) */
+static MEMCTX *
+owner_of (const void *p)
+{
+  return memctx_ptr_context (&memctx_Sa_thread, p);
 }
 
 static bool
@@ -114,15 +121,16 @@ TEST_CASE ("R1 the threshold splits a window's requests between the context and 
   REQUIRE ((small && at && above && huge));
 
   CHECK (memctx_owns_ptr (small));
-  CHECK (memctx_block_of (small)->owner == g);
+  CHECK (owner_of (small) == g);
   CHECK (memctx_owns_ptr (at));
-  CHECK (memctx_block_of (at)->owner == g);
-  CHECK (memctx_block_of (at)->nslots == 17);
+  CHECK (owner_of (at) == g);
+  /* 1 MiB and its headers are past the largest block: a segment of its own */
+  CHECK ((memctx_ptr_page (at) & MEMCTX_PAGE_ORDER_MASK) == MEMCTX_ORDER_DEDICATED);
   /* refused by the context: the private heap's, nothing taken from the context */
   CHECK_FALSE (memctx_owns_ptr (above));
   CHECK_FALSE (memctx_owns_ptr (huge));
-  /* small fits the context's self-hosted first block; at takes 17 slots */
-  CHECK (memctx_mem_allocated (g, false) == held + 17 * MEMCTX_SLOT_SIZE);
+  /* small fits the context's self-hosted first block; at takes just the pages it needs: 1 MiB and one for its headers */
+  CHECK (memctx_mem_allocated (g, false) == held + BYPASS + MEMCTX_PAGE_SIZE);
 #if !defined (NDEBUG)
   CHECK (memctx_debug_bypass_count () == bypassed + 2);
 #else
@@ -167,10 +175,9 @@ TEST_CASE ("R2 realloc keeps a value in its context up to the threshold, moves i
   char *x = (char *) db_private_realloc (NULL, w, BYPASS);
   REQUIRE (x != nullptr);
   CHECK (memctx_owns_ptr (x));
-  CHECK (memctx_block_of (x)->owner == g);
+  CHECK (owner_of (x) == g);
   CHECK (filled (x, 0x44, (size_t) 200 << 10));
   memset (x, 0x55, BYPASS);
-  MEMCTX_BLOCK *xb = memctx_block_of (x);
   const size_t with_x = memctx_mem_allocated (g, false);
 
   /* past the threshold: moved to the private heap, every byte kept, the context's run released */
@@ -178,8 +185,8 @@ TEST_CASE ("R2 realloc keeps a value in its context up to the threshold, moves i
   REQUIRE (y != nullptr);
   CHECK_FALSE (memctx_owns_ptr (y));
   CHECK (filled (y, 0x55, BYPASS));
-  CHECK (xb->owner == nullptr);
-  CHECK (memctx_mem_allocated (g, false) == with_x - 17 * MEMCTX_SLOT_SIZE);
+  CHECK (owner_of (x) == nullptr);
+  CHECK (memctx_mem_allocated (g, false) == with_x - (BYPASS + MEMCTX_PAGE_SIZE));
   /* the heap value grows and shrinks on the heap, the window open or not */
   memset (y + BYPASS, 0x66, 4096);
   char *z = (char *) db_private_realloc (NULL, y, (size_t) 6 << 20);

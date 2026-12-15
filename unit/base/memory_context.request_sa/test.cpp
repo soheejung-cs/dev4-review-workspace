@@ -22,7 +22,7 @@
  * Real code: memory_context.c (unit under test, SA: one process-wide thread state), memory_alloc.c, lea_heap.c
  * (+ malloc_2_8_3.c).  Faked: db_is_utility_thread () (false), db_on_server, memctx_check_failed () (counts),
  * memctx_debug_log_bypass () (no log), prm_Def (use_system_malloc no, er_log_debug no), er_set ()/er_errid ()/er_clear ()
- * (the last error id).  The range is reserved once: 64 MiB, thread
+ * (the last error id).  The backend is set up once: thread
  * cache 256 KiB, bypass 1 MiB, request context on; hooks.cpp flips the request switch.
  */
 #include "catch.hpp"
@@ -105,7 +105,7 @@ static const size_t BYPASS = (size_t) 1024 * 1024;
 static void
 setup ()
 {
-  static const MEMCTX_CONFIG config = { true, (size_t) 64 << 20, (size_t) 256 << 10, BYPASS, true };
+  static const MEMCTX_CONFIG config = { true, (size_t) 256 << 10, BYPASS, true };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
   memctx_hook_set_request_enabled (true);
@@ -164,8 +164,8 @@ TEST_CASE ("S1 a bracket takes the request context, its end resets it and clears
   void *small = db_private_alloc (NULL, 100);
   void *at = db_private_alloc (NULL, BYPASS);
   REQUIRE ((small && at));
-  CHECK (memctx_block_of (small)->owner == req);
-  CHECK (memctx_block_of (at)->owner == req);
+  CHECK (memctx_ptr_context (&memctx_Sa_thread, small) == req);
+  CHECK (memctx_ptr_context (&memctx_Sa_thread, at) == req);
   CHECK_FALSE (memctx_Sa_thread.lea_dirty);
   void *above = db_private_alloc (NULL, BYPASS + 1);
   REQUIRE (above != nullptr);
@@ -217,7 +217,7 @@ TEST_CASE ("S2 a method call's enter and exit nest in the outer request", "[cont
   CHECK (memctx_Sa_thread.depth == 2);
   char *inner = (char *) db_private_alloc (NULL, 300);
   REQUIRE (inner != nullptr);
-  CHECK (memctx_block_of (inner)->owner == req);	/* the outer request's context */
+  CHECK (memctx_ptr_context (&memctx_Sa_thread, inner) == req);	/* the outer request's context */
   exit_server ();
   CHECK (db_on_server == 0);
   CHECK (memctx_Sa_thread.depth == 1);
@@ -300,12 +300,12 @@ TEST_CASE ("S5 the base inside a row window is the request context", "[contract]
   MEMCTX *saved = memctx_thread_switch (&memctx_Sa_thread, row);
   void *in_row = db_private_alloc (NULL, 64);
   REQUIRE (in_row != nullptr);
-  CHECK (memctx_block_of (in_row)->owner == row);
+  CHECK (memctx_ptr_context (&memctx_Sa_thread, in_row) == row);
   MEMCTX *window = memctx_switch_to_base (NULL);
   CHECK (window == row);
   void *kept = db_private_alloc (NULL, 64);
   REQUIRE (kept != nullptr);
-  CHECK (memctx_block_of (kept)->owner == req);
+  CHECK (memctx_ptr_context (&memctx_Sa_thread, kept) == req);
   (void) memctx_thread_switch (&memctx_Sa_thread, window);
   (void) memctx_thread_switch (&memctx_Sa_thread, saved);
   memctx_delete (row);

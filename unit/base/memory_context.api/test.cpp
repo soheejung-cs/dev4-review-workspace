@@ -3,10 +3,11 @@
  *
  * The API the executor relies on: a context tree whose reset deletes the children and calls the callbacks (latest
  * first) before releasing memory, two kinds (GENERAL size classes with an 8 byte header and a free list; ROW pointer
- * bump with no header), blocks aligned to a 64 KiB slot inside one reserved range so that the header of the block
- * holding a pointer names its context, a per-thread cache of released runs capped by memctx_thread_cache_size (the
- * rest goes back with MADV_DONTNEED -- a run the range holds free is told by its slot's state, never read: its
- * access may be gone, T23), and block granular accounting.
+ * bump with no header), blocks of 8 KiB to 1 MiB taken from segments the backend maps as they are needed (the first
+ * block of a context 8 KiB, each next one twice the last), a per-thread cache of released blocks capped by
+ * memctx_thread_cache_size (the rest goes to the pool all threads share), and block granular accounting.  What a
+ * block is and who holds it is written outside it and reached through the page map: the backend's own contract is
+ * the suite memory_context.buddy.
  *
  *   T1  [contract] tree: reset deletes the children (each child's subtree first), then calls the callbacks latest
  *       first; delete does the same and leaves no live context
@@ -14,56 +15,53 @@
  *   T3  [contract] (PR#9229 review, r4924474646) size classes by what a chunk holds: a power of two and 8 bytes
  *       (24 B .. 8,200 B, 16,392 B) in a chunk 8 bytes larger; boundaries exact; 64 bytes take 80, 8 KiB and 16 KiB
  *       a chunk of their own class
- *   T3b [contract] three requests of 16 KiB share a block; when the context moves to a new block the rest of the old
- *       one is on the free lists as chunks of the largest classes that fit (all of it but less than 32 bytes) and a
- *       request of 8 KiB comes out of it; a reset drops the carved chunks; 16,393 bytes take a block, 64 KiB two slots
+ *   T3b [contract] requests of 8 KiB and 16 KiB share blocks; when the context moves to a new block the rest of the
+ *       old one is on the free lists as chunks of the largest classes that fit (all of it but less than 32 bytes) and
+ *       a smaller request comes out of it; a reset drops the carved chunks; 16,393 bytes take a block of 32 KiB,
+ *       64 KiB one of 128 KiB (its headers do not fit 64 KiB)
  *   T3c [contract] (self review G3-02) a ROW request takes its size rounded up to 16 bytes and no more (64 takes 64);
  *       a request of 0 bytes has an address of its own; the latest allocation grows in place by the same rounding
  *   T4  [contract] a large chunk takes a block of its own and gives it back at its free (accounting drops at once)
- *   T5  [contract] owner lookup: the block header of any pointer names its context and kind
- *   T6  [contract] block cache: a thread keeps released runs up to the cap, the rest goes back to the system (its
- *       header reads zero); the next context takes the cached runs first
- *   T7  [contract] address range test: context pointers in, malloc/stack/NULL out
+ *   T5  [contract] owner lookup: the head of the block of any pointer names its context, its page its kind
+ *   T6  [contract] block cache: a thread keeps released blocks up to the cap, the largest of the rest go to the pool
+ *       (free there, their pages still the server's); the next context takes the kept blocks first
+ *   T7  [contract] address test: context pointers in, malloc/stack/NULL out; a block is aligned to its size
  *   T8  [contract] accounting: context (recursive), thread and server totals follow every block
- *   T9  [contract] ROW late free: a free after the reset, after the delete (block cached) and after the run went back
- *       to the system does nothing; a run never changes kind (a released ROW block never serves a GENERAL context)
+ *   T9  [contract] ROW late free: a free after the reset, after the delete (block cached) and after the block went
+ *       back to the pool and its pages to the system does nothing; a block never changes kind (a released ROW block
+ *       never serves a GENERAL context)
  *   T10 [contract] realloc: GENERAL in place within the class, copy beyond; ROW in place for the latest allocation,
  *       copy (bytes up to the bump pointer) otherwise
  *   T11 [contract] ROW reset rewinds the first block: the next row gets the same address
  *   T12 [contract] embedded (memctx_init) root and a child whose MEMCTX is a chunk of its parent
- *   T13 [contract] the range's free runs: split, coalesce of GENERAL neighbours only (ROW runs never merge)
- *   T14 [contract] memctx_thread_final () gives every cached run back
- *   T15 [contract] two threads with their own contexts and caches, the range shared: no interference, totals back
- *   T16 [contract] runs up to memctx_bypass_size (1 MiB) take their exact length -- a 1 MiB request 17 slots -- and
- *       the accounting counts exactly those bytes; a released run that does not fit the kept cap waits on the pending
- *       list and the next request of its length takes it back
+ *   T14 [contract] memctx_thread_final () gives every cached block to the pool
+ *   T15 [contract] two threads with their own contexts and caches, the pool shared: no interference, totals back
+ *   T16 [contract] blocks up to memctx_bypass_size: the order that holds the request (200 KiB takes 256 KiB), 1 MiB
+ *       with its headers a segment of its own of just its pages; the accounting counts exactly those bytes; a
+ *       released block the thread keeps is the next request's of its order
  *   T17 [contract] a request above memctx_bypass_size is refused (NULL: the caller takes the existing heap), counted
- *       in a debug build; with the threshold raised, a run longer than any cache holds goes back to the system at
- *       its release
- *   T18 [contract] pending runs past 64 MiB go back down to 32 MiB, the oldest first; the trim returns the rest
+ *       in a debug build; with the threshold raised, a dedicated block goes to the pool at its release
  *   T19 [contract] the threshold itself still fits a context; usable size of small, large and row values
  *   T20 [contract] (PR#9229 review, r4924474597) a ROW request within 16 bytes of SIZE_MAX, whose rounding wraps to
  *       0, is refused (NULL, the bump pointer and the latest allocation unchanged) -- on the release build's inline
  *       path as on the checked one
- *   T22 [contract] (PR#9229 review, r4924474659) a pending list is linked both ways: reuse takes the run released
- *       last (the head), a flush the oldest (the tail), the two ends agree after any mix, and an emptied list has no
- *       tail -- 2,000 one-slot blocks released past the cache
- *   T23 [contract] (PR#9229 review, r4924474677) the idle top of the writable part goes back to the system: after a
- *       spike's runs came back and the thread's cache with them, the range is writable up to the highest slot a
- *       thread holds plus 16 MiB at most, the rest mapped without access; a late free of an address up there is
- *       settled by the slot states without a fault; the next spike gets the same runs, writable and zero; 4,000
- *       random gives and takes with trims in between never fault
- *   T21 [contract] (PR#9229 review, r4924474585) the slot states tell what an address is without reading it: the
- *       start of a GENERAL or ROW run a thread holds, the inside of a run, a slot whose run went back to the system
- *       (its kind stays), a slot never handed out, an address outside the range; a late free of a row value does
- *       nothing, a late free of a GENERAL address -- or of an address in a slot never handed out, whose memory is
- *       not even readable -- is refused and counted
+ *   T21 [contract] (PR#9229 review, r4924474585) the page states tell what an address is without reading it: the
+ *       first page of a GENERAL or ROW block a thread holds, an inner page, a page of a block that went back to the
+ *       pool (its kind stays), an address outside every segment; a late free of a row value does nothing, a late
+ *       free of a GENERAL address is refused and counted
+ *   T23 [contract] (PR#9229 review, r4924474677) a spike's memory goes back to the system: after its contexts are
+ *       gone and the thread retired, what the pool keeps mapped with its pages is its allowance at most, and a trim
+ *       of everything leaves one segment mapped; a late free of an address up there is settled without a fault; the
+ *       next spike gets memory again, zeroed; 4,000 random gives and takes with trims in between never fault
  *   D1  [contract] (debug build) double free, a free of a pointer that is no chunk, a context used by another thread,
  *       deleting the current context: each detected; freed GENERAL bytes and rewound ROW bytes are poisoned (0x7f)
  *
+ * Gone with the first backend (64 KiB slots in one reserved range): T13 (free runs split and coalesce -- now
+ * memory_context.buddy B1/B2), T18 and T22 (the pending lists: a thread keeps nothing past its cap now).
+ *
  * Real code: memory_context.c (unit under test).  Faked: memctx_get_thread_state () (a thread_local state instead of
  * the thread entry's), memctx_check_failed () (counts instead of asserting), memctx_debug_log_bypass () (no log).
- * The range is reserved once for the process: 256 MiB, thread cache 256 KiB (4 slots), bypass 1 MiB (the default).
+ * The backend is set up once for the process: thread cache 256 KiB, bypass 1 MiB (the default).
  */
 #include "catch.hpp"
 
@@ -106,33 +104,59 @@ memctx_debug_log_bypass (INT64, size_t)
 }
 
 /* ---- hooks (hooks.cpp, appended to the TU) ---- */
-MEMCTX_BLOCK *memctx_hook_global_get (int kind, uint32_t nslots);
-void memctx_hook_global_put (MEMCTX_BLOCK *blk, int kind, uint32_t nslots);
-bool memctx_hook_coalesce (int kind);
-int memctx_hook_free_runs (int kind, uint32_t nslots);
 size_t memctx_hook_cache_cap (void);
 int memctx_hook_state (void);
-size_t memctx_hook_committed (void);
-size_t memctx_hook_hwm (void);
-size_t memctx_hook_held_top (void);
 
-/* whether the run a pointer lay in went back to the range: asked of the slot states -- its pages are gone, and with
- * memctx_range_trim () its access may be too, so the run itself is not read */
+/* the context that holds a pointer on this thread, NULL when none does (the page map, the block's head) */
+static MEMCTX *
+owner_of (const void *p)
+{
+  return memctx_ptr_context (&tl_state, p);
+}
+
+/* where the block an address lies in starts: of an address in a block a thread holds */
+static MEMCTX_BLOCK *
+block_of (const void *p)
+{
+  MEMCTX_UNIT *unit = memctx_unit_of (p);
+  const int page = memctx_unit_page (unit, p);
+  MEMCTX_HEAD *head = memctx_unit_head (unit, p, page);
+  return (MEMCTX_BLOCK *) (unit->base + ((uintptr_t) (head - unit->head) << (MEMCTX_PAGE_SHIFT + 1)));
+}
+
+/* the order of the block an address lies in */
+static int
+order_of (const void *p)
+{
+  return memctx_ptr_page (p) & MEMCTX_PAGE_ORDER_MASK;
+}
+
+/* whether the block a pointer lay in went back to the pool: asked of the page states -- the block itself is not
+ * read (its pages may be with the system) */
 static bool
 went_back (const void *p)
 {
-  const int slot = memctx_ptr_slot (memctx_block_of (p));
-  return slot != MEMCTX_SLOT_OUTSIDE && (slot & MEMCTX_SLOT_HEAD) == 0 && (slot & MEMCTX_SLOT_FREE) != 0;
+  const int page = memctx_ptr_page (p);
+  return page != MEMCTX_PAGE_OUTSIDE && !MEMCTX_PAGE_IS_HELD (page);
 }
 
-static const size_t RESERVE = (size_t) 256 * 1024 * 1024;
+static MEMCTX_POOL_STATS
+pool ()
+{
+  MEMCTX_POOL_STATS s;
+  memctx_pool_stats (&s);
+  return s;
+}
+
+static const size_t KIB = 1024;
+static const size_t FIRST = 8 * 1024;	/* a context's first block */
 static const size_t CACHE_CAP = (size_t) 256 * 1024;
 static const size_t BYPASS = (size_t) 1024 * 1024;
 
 static void
 backend ()
 {
-  static const MEMCTX_CONFIG config = { true, RESERVE, CACHE_CAP, BYPASS };
+  static const MEMCTX_CONFIG config = { true, CACHE_CAP, BYPASS };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
   REQUIRE (memctx_is_enabled ());
@@ -254,68 +278,67 @@ TEST_CASE ("T3b requests of 8 KiB and 16 KiB share blocks, and a block's rest is
   backend ();
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
   REQUIRE (g != nullptr);
-  const size_t one = memctx_mem_allocated (g, false);
-  REQUIRE (one == MEMCTX_SLOT_SIZE);
+  REQUIRE (memctx_mem_allocated (g, false) == FIRST);
 
-  /* three pages of 16 KiB in the context's first block (each took a block of its own before: 192 KiB) */
+  /* a page of 16 KiB does not fit the first block (8 KiB): the next block is the order that holds it, 32 KiB, and
+   * the rest of the first one -- 8,192 - 64 (block header) - 240 (the MEMCTX, rounded) -- becomes free chunks */
+  const size_t rest0 = (size_t) (g->bump_end - g->bump_ptr);
+  const MEMCTX_BLOCK *first = block_of (g);
   char *p16[3];
-  for (int i = 0; i < 3; i++)
-    {
-      p16[i] = (char *) memctx_alloc (g, 16384);
-      REQUIRE (p16[i] != nullptr);
-      memset (p16[i], 0x16, 16384);
-      CHECK (memctx_block_of (p16[i]) == memctx_block_of (g));
-    }
-  CHECK (p16[1] - p16[0] == 16400);
-  CHECK (memctx_mem_allocated (g, false) == one);
+  p16[0] = (char *) memctx_alloc (g, 16384);
+  REQUIRE (p16[0] != nullptr);
+  CHECK (block_of (p16[0]) != first);
+  CHECK (order_of (p16[0]) == 3);
+  CHECK (memctx_mem_allocated (g, false) == FIRST + 32 * KIB);
   CHECK (memctx_usable_size (p16[0]) == 16392);
-
-  /* the rest of the block: 65,536 - 64 (block header) - 240 (the MEMCTX, rounded) - 3 x 16,400 = 16,032 bytes, less
-   * than a chunk of the class asked next.  The context moves to a new block, and the rest becomes free chunks of
-   * the largest classes that fit: 8,208 + 4,112 + 2,064 + 1,040 + 528 + 80 = 16,032 */
-  const size_t rest = (size_t) (g->bump_end - g->bump_ptr);
-  REQUIRE (rest < 16400);
-  REQUIRE (rest >= 8208);
-  const MEMCTX_BLOCK *first = memctx_block_of (g);
-  char *p4 = (char *) memctx_alloc (g, 16384);
-  REQUIRE (p4 != nullptr);
-  CHECK (memctx_block_of (p4) != first);
-  CHECK (memctx_mem_allocated (g, false) == 2 * one);
   size_t carved = 0;
   for (int cls = 0; cls < MEMCTX_NUM_CLASSES; cls++)
     {
-      for (void *f = g->freelist[cls]; f != nullptr; f = * (void **) f)
+      for (void *f = g->freelist[cls]; f != nullptr; f = *(void **) f)
 	{
-	  CHECK (memctx_block_of (f) == first);
+	  CHECK (block_of (f) == first);
 	  carved += MEMCTX_CLASS_SIZE (cls);
 	}
     }
-  CHECK (carved <= rest);
-  CHECK (rest - carved < MEMCTX_CLASS_SIZE (0));	/* all of it but less than the smallest chunk */
-  /* a page of 8 KiB comes out of the first block's rest, not out of the new block */
-  char *p8 = (char *) memctx_alloc (g, 8192);
-  REQUIRE (p8 != nullptr);
-  CHECK (memctx_block_of (p8) == first);
-  memset (p8, 0x08, 8192);
-  CHECK (p16[2][16383] == 0x16);
+  CHECK (carved <= rest0);
+  CHECK (rest0 - carved < MEMCTX_CLASS_SIZE (0));	/* all of it but less than the smallest chunk */
+  /* a request of 4 KiB comes out of the first block's rest, not out of the new block */
+  char *p4 = (char *) memctx_alloc (g, 4096);
+  REQUIRE (p4 != nullptr);
+  CHECK (block_of (p4) == first);
+  memset (p4, 0x04, 4096);
   /* and frees as any chunk: back on its class's list, taken again */
-  memctx_free (p8);
-  CHECK (memctx_alloc (g, 8000) == p8);
-  /* seven pages of 8 KiB to a block (57,456 of its 65,464 bytes): each took 64 KiB before */
+  memctx_free (p4);
+  CHECK (memctx_alloc (g, 4000) == p4);
+
+  /* the next pages share blocks: the second does not fit the 32 KiB block's rest, and the block after it is twice
+   * as large (64 KiB) and holds three */
+  memset (p16[0], 0x16, 16384);
+  p16[1] = (char *) memctx_alloc (g, 16384);
+  p16[2] = (char *) memctx_alloc (g, 16384);
+  REQUIRE ((p16[1] != nullptr && p16[2] != nullptr));
+  CHECK (order_of (p16[1]) == 4);
+  CHECK (block_of (p16[2]) == block_of (p16[1]));
+  CHECK (p16[2] - p16[1] == 16400);
+  CHECK (memctx_mem_allocated (g, false) == FIRST + 32 * KIB + 64 * KIB);
+  memset (p16[1], 0x17, 16384);
+  CHECK (p16[0][16383] == 0x16);
+  /* pages of 8 KiB: 28 of them (230 KiB) in the blocks that follow -- 128 KiB, 256 KiB -- and the rests carved on the
+   * way; each took a block of 64 KiB of its own with the first backend's classes */
   const size_t before = memctx_mem_allocated (g, false);
   for (int i = 0; i < 28; i++)
     {
       REQUIRE (memctx_alloc (g, 8192) != nullptr);
     }
-  CHECK (memctx_mem_allocated (g, false) <= before + 4 * one);
-  /* above the last class: a block of its own, as before (64 KiB with its headers takes two slots) */
+  CHECK (memctx_mem_allocated (g, false) <= before + 128 * KIB + 256 * KIB);
+  /* above the last class: a block of its own, of the order that holds the chunk and its headers */
   void *big = memctx_alloc (g, 16393);
   REQUIRE (big != nullptr);
-  CHECK (memctx_block_of (big)->large == 1);
-  CHECK (memctx_block_of (big)->nslots == 1);
+  CHECK (block_of (big)->large == 1);
+  CHECK (order_of (big) == 3);
   void *slot64 = memctx_alloc (g, 65536);
   REQUIRE (slot64 != nullptr);
-  CHECK (memctx_block_of (slot64)->nslots == 2);
+  CHECK (order_of (slot64) == 5);	/* 64 KiB and 80 bytes of headers: 128 KiB (written pages only cost memory) */
 #if !defined (NDEBUG)
   const int failed = g_check_failed.load ();
 #endif
@@ -324,7 +347,10 @@ TEST_CASE ("T3b requests of 8 KiB and 16 KiB share blocks, and a block's rest is
     {
       CHECK (g->freelist[cls] == nullptr);
     }
-  CHECK (memctx_alloc (g, 16384) == p16[0]);
+  CHECK (memctx_mem_allocated (g, false) == FIRST);
+  /* the growth starts over from the block the reset keeps */
+  CHECK (memctx_alloc (g, 16384) != nullptr);
+  CHECK (memctx_mem_allocated (g, false) == FIRST + 32 * KIB);
 #if !defined (NDEBUG)
   CHECK (g_check_failed.load () == failed);
 #endif
@@ -380,20 +406,22 @@ TEST_CASE ("T4 large chunk returns its block at once", "[contract]")
   REQUIRE (big != nullptr);
   CHECK (((uintptr_t) big % MEMCTX_ALIGN) == 0);
   memset (big, 1, 100 * 1024);
-  MEMCTX_BLOCK *blk = memctx_block_of (big);
+  MEMCTX_BLOCK *blk = block_of (big);
   CHECK (blk->large == 1);
-  CHECK (blk->nslots == 2);	/* 80 + 100 KiB in 64 KiB slots */
-  CHECK (memctx_mem_allocated (g, false) == before + 2 * MEMCTX_SLOT_SIZE);
-  CHECK (memctx_server_mem_allocated () == server_before + 2 * MEMCTX_SLOT_SIZE);
+  CHECK (blk->order == 5);	/* 80 + 100 KiB: 128 KiB */
+  CHECK (blk->bytes == 128 * KIB);
+  CHECK (((uintptr_t) blk % (128 * KIB)) == 0);	/* aligned to its size */
+  CHECK (memctx_mem_allocated (g, false) == before + 128 * KIB);
+  CHECK (memctx_server_mem_allocated () == server_before + 128 * KIB);
   memctx_free (big);
   CHECK (memctx_mem_allocated (g, false) == before);
   CHECK (memctx_server_mem_allocated () == server_before);
-  CHECK (blk->owner == nullptr);
+  CHECK (owner_of (big) == nullptr);
   memctx_delete (g);
   clean_thread ();
 }
 
-TEST_CASE ("T5 owner and kind from the block header", "[contract]")
+TEST_CASE ("T5 owner and kind from the block's head and page", "[contract]")
 {
   backend ();
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
@@ -404,10 +432,13 @@ TEST_CASE ("T5 owner and kind from the block header", "[contract]")
       void *pg = memctx_alloc (g, 1 + (i * 37) % 3000);
       void *pr = memctx_alloc (r, 1 + (i * 53) % 9000);
       REQUIRE ((pg && pr));
-      CHECK (memctx_block_of (pg)->owner == g);
-      CHECK (memctx_block_of (pg)->kind == MEMCTX_GENERAL);
-      CHECK (memctx_block_of (pr)->owner == r);
-      CHECK (memctx_block_of (pr)->kind == MEMCTX_ROW);
+      CHECK (owner_of (pg) == g);
+      CHECK (block_of (pg)->kind == MEMCTX_GENERAL);
+      CHECK ((memctx_ptr_page (pg) & MEMCTX_PAGE_ROW) == 0);
+      CHECK (owner_of (pr) == r);
+      CHECK (block_of (pr)->kind == MEMCTX_ROW);
+      CHECK ((memctx_ptr_page (pr) & MEMCTX_PAGE_ROW) != 0);
+      CHECK (block_of (pr)->head->owner == &tl_state);
       CHECK (memctx_is_row_ptr (pr));
       CHECK_FALSE (memctx_is_row_ptr (pg));
     }
@@ -415,7 +446,7 @@ TEST_CASE ("T5 owner and kind from the block header", "[contract]")
   clean_thread ();
 }
 
-TEST_CASE ("T6 block cache cap and return", "[contract]")
+TEST_CASE ("T6 block cache cap, and the rest to the pool", "[contract]")
 {
   backend ();
   REQUIRE (memctx_hook_cache_cap () == CACHE_CAP);
@@ -426,67 +457,67 @@ TEST_CASE ("T6 block cache cap and return", "[contract]")
   MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ROW, nullptr);
   REQUIRE (r != nullptr);
   std::vector<MEMCTX_BLOCK *> blocks;
-  for (int i = 0; i < 24; i++)
+  size_t total = 0;
+  for (int i = 0; i < 60; i++)
     {
-      /* four 16000 byte rows fill a 64 KiB block: six blocks */
+      /* 16,000 byte rows: blocks of 16, 32 .. 512 KiB after the context's own 8 KiB, which holds none */
       void *p = memctx_alloc (r, 16000);
       REQUIRE (p != nullptr);
       memset (p, 2, 16000);
-      if (blocks.empty () || blocks.back () != memctx_block_of (p))
+      if (blocks.empty () || blocks.back () != block_of (p))
 	{
-	  blocks.push_back (memctx_block_of (p));
+	  blocks.push_back (block_of (p));
+	  total += blocks.back ()->bytes;
 	}
     }
-  REQUIRE (blocks.size () == 6);
+  REQUIRE (blocks.size () == 6);	/* 16 + 32 + 64 + 128 + 256 + 512 KiB */
+  REQUIRE (memctx_mem_allocated (r, false) == FIRST + total);
+  total += FIRST;
   const size_t cached_server_before = memctx_server_mem_cached ();
+  const MEMCTX_POOL_STATS p0 = pool ();
   memctx_delete (r);
-  /* the self-hosted first block and three others fit the 4 slot cap; two wait on the pending list -- no system call
-   * on the free path */
-  CHECK (tl_state.cached_bytes == CACHE_CAP);
-  CHECK (tl_state.pending_bytes == 2 * MEMCTX_SLOT_SIZE);
-  CHECK (memctx_server_mem_cached () == cached_server_before + 6 * MEMCTX_SLOT_SIZE);
-  auto count = [&blocks] (int &zeroed, int &kept)
-  {
-    zeroed = kept = 0;
-    for (MEMCTX_BLOCK *b : blocks)
-      {
-		if (went_back (b))
-	  {
-	    zeroed++;		/* MADV_DONTNEED: its pages went back, the header with them */
-	  }
-	else if (b->kind == MEMCTX_ROW && b->owner == nullptr)
-	  {
-	    kept++;
-	  }
-      }
-  };
-  int zeroed, kept;
-  count (zeroed, kept);
-  CHECK (zeroed == 0);
-  CHECK (kept == 6);
-  /* the end of the query returns the pending ones together */
-  memctx_thread_trim (&tl_state);
-  CHECK (tl_state.pending_bytes == 0);
-  CHECK (memctx_server_mem_cached () == cached_server_before + CACHE_CAP);
-  count (zeroed, kept);
-  CHECK (zeroed == 2);
-  CHECK (kept == 4);
+  /* no system call on the free path: every block is still the server's, kept by the thread up to its cap (the
+   * largest went to the pool as the cap was passed, down to half of it) or free in the pool */
+  CHECK (tl_state.cached_bytes <= CACHE_CAP);
+  CHECK (tl_state.cached_bytes > 0);
+  CHECK (tl_state.pool_dirty);
+  CHECK (memctx_server_mem_cached () == cached_server_before + total);
+  const MEMCTX_POOL_STATS p1 = pool ();
+  CHECK (p1.free_bytes == p0.free_bytes + total - tl_state.cached_bytes);
+  CHECK (p1.resident_bytes == p0.resident_bytes + total - tl_state.cached_bytes);
+  CHECK (p1.unmaps == p0.unmaps);
+  int in_pool = 0, kept = 0;
+  for (MEMCTX_BLOCK * b:blocks)
+    {
+      if (went_back (b))
+	{
+	  in_pool++;
+	}
+      else
+	{
+	  kept++;
+	  CHECK (MEMCTX_ATOMIC_LOAD (&b->head->owner) == nullptr);	/* held by the thread, by no context */
+	}
+    }
+  CHECK (in_pool >= 2);		/* the 512 KiB and the 256 KiB blocks at least */
+  CHECK (went_back (blocks.back ()));
+  CHECK (kept >= 1);
 
-  /* the next ROW context takes cached runs first */
+  /* the next ROW context takes a kept block first: nothing leaves the pool */
+  const size_t cached = tl_state.cached_bytes;
   MEMCTX *r2 = memctx_create (nullptr, "r2", MEMCTX_ROW, nullptr);
   REQUIRE (r2 != nullptr);
-  CHECK (tl_state.cached_bytes == CACHE_CAP - MEMCTX_SLOT_SIZE);
-  bool reused = false;
-  for (MEMCTX_BLOCK *b : blocks)
-    {
-      reused = reused || (b == memctx_block_of (r2));
-    }
-  CHECK (reused);
+  CHECK (tl_state.cached_bytes == cached - FIRST);
+  CHECK (pool ().free_bytes == p1.free_bytes);
   memctx_delete (r2);
+  /* the end of the query: the pool keeps its allowance (16 MiB), the thread what it kept */
+  memctx_thread_trim (&tl_state);
+  CHECK_FALSE (tl_state.pool_dirty);
+  CHECK (tl_state.cached_bytes == cached);
   clean_thread ();
 }
 
-TEST_CASE ("T7 address range test", "[contract]")
+TEST_CASE ("T7 address test", "[contract]")
 {
   backend ();
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
@@ -499,11 +530,12 @@ TEST_CASE ("T7 address range test", "[contract]")
   CHECK_FALSE (memctx_owns_ptr (m));
   CHECK_FALSE (memctx_owns_ptr (&on_stack));
   CHECK_FALSE (memctx_owns_ptr (nullptr));
-  CHECK (memctx_owns_ptr (memctx_Range_start));
-  CHECK_FALSE (memctx_owns_ptr (memctx_Range_end));
-  CHECK (memctx_owns_ptr (memctx_Range_end - 1));
-  CHECK ((size_t) (memctx_Range_end - memctx_Range_start) == RESERVE);
-  CHECK (((uintptr_t) memctx_Range_start % MEMCTX_SLOT_SIZE) == 0);
+  CHECK_FALSE (memctx_owns_ptr ((void *) UINTPTR_MAX));
+  /* the context's first block: 8 KiB, aligned to its size, the MEMCTX right after its header */
+  CHECK (((uintptr_t) block_of (g) % FIRST) == 0);
+  CHECK ((char *) g == (char *) block_of (g) + MEMCTX_BLOCK_HEADER_SIZE);
+  CHECK (block_of (p) == block_of (g));
+  CHECK (memctx_owns_ptr ((char *) block_of (g) + FIRST - 1));
   free (m);
   memctx_delete (g);
   clean_thread ();
@@ -519,26 +551,27 @@ TEST_CASE ("T8 accounting", "[contract]")
   MEMCTX *g = memctx_create (&root, "g", MEMCTX_GENERAL, nullptr);
   MEMCTX *r = memctx_create (g, "r", MEMCTX_ROW, nullptr);
   REQUIRE ((g && r));
-  /* root holds g's MEMCTX, g holds r's */
-  CHECK (memctx_mem_allocated (&root, false) == MEMCTX_SLOT_SIZE);
-  CHECK (memctx_mem_allocated (g, false) == MEMCTX_SLOT_SIZE);
-  (void) memctx_alloc (r, 30000);	/* the first allocation: a normal block, kept by the resets */
+  /* root holds g's MEMCTX, g holds r's: 8 KiB each */
+  CHECK (memctx_mem_allocated (&root, false) == FIRST);
+  CHECK (memctx_mem_allocated (g, false) == FIRST);
+  (void) memctx_alloc (r, 30000);	/* the first allocation: a normal block of the order that holds it, kept by the resets */
   CHECK (r->keeper != nullptr);
-  CHECK (memctx_mem_allocated (r, false) == MEMCTX_SLOT_SIZE);
+  CHECK (memctx_mem_allocated (r, false) == 32 * KIB);
   for (int i = 0; i < 4; i++)
     {
-      (void) memctx_alloc (r, 10000);	/* three fit the rest of the block, the fourth takes a second */
+      (void) memctx_alloc (r, 10000);	/* none fits the 2,704 bytes left: a second block, twice the first (64 KiB) */
     }
-  (void) memctx_alloc (r, 60000);	/* above MEMCTX_ROW_MAX_BUMP, more than the 55472 bytes left: a block of its own */
-  (void) memctx_alloc (g, 20 * 1024);	/* a large chunk: a block of its own */
-  CHECK (memctx_mem_allocated (r, false) == 3 * MEMCTX_SLOT_SIZE);
-  CHECK (memctx_mem_allocated (g, false) == 2 * MEMCTX_SLOT_SIZE);
-  CHECK (memctx_mem_allocated (&root, true) == 6 * MEMCTX_SLOT_SIZE);
-  CHECK (tl_state.mem_allocated == 6 * MEMCTX_SLOT_SIZE);
-  CHECK (memctx_server_mem_allocated () == server0 + 6 * MEMCTX_SLOT_SIZE);
+  CHECK (memctx_mem_allocated (r, false) == 32 * KIB + 64 * KIB);
+  (void) memctx_alloc (r, 60000);	/* above MEMCTX_ROW_MAX_BUMP, more than the block has left: a block of its own */
+  (void) memctx_alloc (g, 20 * 1024);	/* a large chunk: a block of its own (32 KiB) */
+  CHECK (memctx_mem_allocated (r, false) == 32 * KIB + 64 * KIB + 64 * KIB);
+  CHECK (memctx_mem_allocated (g, false) == FIRST + 32 * KIB);
+  CHECK (memctx_mem_allocated (&root, true) == 2 * FIRST + 192 * KIB);
+  CHECK (tl_state.mem_allocated == 2 * FIRST + 192 * KIB);
+  CHECK (memctx_server_mem_allocated () == server0 + 2 * FIRST + 192 * KIB);
   memctx_reset (r);
-  CHECK (memctx_mem_allocated (r, false) == MEMCTX_SLOT_SIZE);	/* the first block stays */
-  CHECK (memctx_mem_allocated (&root, true) == 4 * MEMCTX_SLOT_SIZE);
+  CHECK (memctx_mem_allocated (r, false) == 32 * KIB);	/* the first block stays */
+  CHECK (memctx_mem_allocated (&root, true) == 2 * FIRST + 64 * KIB);
   memctx_delete (&root);
   CHECK (memctx_server_mem_allocated () == server0);
   clean_thread ();
@@ -554,39 +587,46 @@ TEST_CASE ("T9 ROW late free does nothing, kinds stay apart", "[contract]")
   REQUIRE (r != nullptr);
   char *p = (char *) memctx_alloc (r, 40);
   REQUIRE (p != nullptr);
-  MEMCTX_BLOCK *rblk = memctx_block_of (p);
+  MEMCTX_BLOCK *rblk = block_of (p);
+  const uint64_t refused = memctx_foreign_free_count ();
   memctx_reset (r);
   char *bump = r->bump_ptr;
   memctx_free (p);		/* after the reset */
   CHECK (r->bump_ptr == bump);
   memctx_delete (&root);	/* the ROW block goes to the cache */
-  CHECK (rblk->kind == MEMCTX_ROW);
-  CHECK (rblk->owner == nullptr);
+  CHECK (memctx_is_row_ptr (p));
+  CHECK (owner_of (p) == nullptr);
   memctx_free (p);		/* after the delete */
 
   /* a GENERAL context never takes the cached ROW block */
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
   REQUIRE (g != nullptr);
   void *q = memctx_alloc (g, 10);
-  CHECK (memctx_block_of (q) != rblk);
-  CHECK (memctx_block_of (g) != rblk);
-  MEMCTX_BLOCK *gblk = memctx_block_of (g);
+  CHECK (block_of (q) != rblk);
+  CHECK (block_of (g) != rblk);
+  MEMCTX_BLOCK *gblk = block_of (g);
   memctx_delete (g);		/* its GENERAL block goes to the cache */
-  CHECK (gblk->kind == MEMCTX_GENERAL);
+  CHECK_FALSE (memctx_is_row_ptr (gblk));
 
-  /* nor does a ROW context take a cached GENERAL block (a late free of its old chunks would then be a no-op where a
-   * free list was meant, and a row value's late free a free list push) */
+  /* nor does a ROW context take a cached GENERAL block (a late free of a row value there would be taken for a
+   * chunk's) */
   MEMCTX *r2 = memctx_create (nullptr, "r2", MEMCTX_ROW, nullptr);
   REQUIRE (r2 != nullptr);
-  CHECK (memctx_block_of (r2) != gblk);
-  CHECK (memctx_block_of (r2)->kind == MEMCTX_ROW);
-  CHECK (gblk->kind == MEMCTX_GENERAL);
+  CHECK (block_of (r2) != gblk);
+  CHECK (memctx_is_row_ptr (r2));
+  CHECK_FALSE (memctx_is_row_ptr (gblk));
   memctx_delete (r2);
 
-    /* after the run went back to the system: the free still does nothing */
+  /* after the block went back to the pool and its pages to the system: the free still does nothing */
   memctx_thread_final (&tl_state);
+  (void) memctx_pool_trim (0);
+  memctx_thread_trim_slow (&tl_state);
   CHECK (went_back (rblk));
+  CHECK (memctx_is_row_ptr (p));
   memctx_free (p);
+  CHECK_FALSE (memctx_free_checked (&tl_state, p));
+  CHECK (memctx_foreign_free_count () == refused);
+  /* a realloc of it is refused, though: there is no value to resize */
   void *reused = memctx_realloc_ptr (p, 10);
   CHECK (reused == nullptr);
   clean_thread ();
@@ -609,7 +649,7 @@ TEST_CASE ("T10 realloc", "[contract]")
   char *big = (char *) memctx_realloc (g, b, 50000);	/* into a large chunk */
   REQUIRE (big != nullptr);
   CHECK (memcmp (big, "0123456789abcdefghi", 20) == 0);
-  CHECK (memctx_block_of (big)->large == 1);
+  CHECK (block_of (big)->large == 1);
 
   char *x = (char *) memctx_alloc (r, 16);
   memcpy (x, "row-value-0123", 15);
@@ -652,7 +692,7 @@ TEST_CASE ("T12 embedded root, child header from its parent", "[contract]")
   MEMCTX *child = memctx_create (&root, "child", MEMCTX_ROW, nullptr);
   REQUIRE (child != nullptr);
   CHECK (memctx_owns_ptr (child));
-  CHECK (memctx_block_of (child)->owner == &root);
+  CHECK (owner_of (child) == &root);
   memctx_delete (child);
   /* the MEMCTX chunk went back to the parent's free list */
   CHECK (memctx_alloc (&root, sizeof (MEMCTX)) == (void *) child);
@@ -661,53 +701,7 @@ TEST_CASE ("T12 embedded root, child header from its parent", "[contract]")
   clean_thread ();
 }
 
-TEST_CASE ("T13 free runs split and coalesce: GENERAL runs only", "[contract]")
-{
-  backend ();
-  /* three neighbours fresh from the range (one thread here: nobody else takes slots in between) */
-  MEMCTX_BLOCK *a = memctx_hook_global_get (MEMCTX_GENERAL, 1);
-  MEMCTX_BLOCK *b = memctx_hook_global_get (MEMCTX_GENERAL, 1);
-  MEMCTX_BLOCK *c = memctx_hook_global_get (MEMCTX_ROW, 1);
-  MEMCTX_BLOCK *d = memctx_hook_global_get (MEMCTX_ROW, 1);
-  REQUIRE ((a && b && c && d));
-  if ((char *) b != (char *) a + MEMCTX_SLOT_SIZE || (char *) c != (char *) b + MEMCTX_SLOT_SIZE
-      || (char *) d != (char *) c + MEMCTX_SLOT_SIZE)
-    {
-      WARN ("the range gave no fresh neighbours (free runs of earlier cases): split/coalesce checks skipped");
-      memctx_hook_global_put (a, MEMCTX_GENERAL, 1);
-      memctx_hook_global_put (b, MEMCTX_GENERAL, 1);
-      memctx_hook_global_put (c, MEMCTX_ROW, 1);
-      memctx_hook_global_put (d, MEMCTX_ROW, 1);
-      return;
-    }
-  const int gen2_before = memctx_hook_free_runs (MEMCTX_GENERAL, 2);
-  const int row2_before = memctx_hook_free_runs (MEMCTX_ROW, 2);
-  memctx_hook_global_put (a, MEMCTX_GENERAL, 1);
-  memctx_hook_global_put (b, MEMCTX_GENERAL, 1);
-  memctx_hook_global_put (c, MEMCTX_ROW, 1);
-  memctx_hook_global_put (d, MEMCTX_ROW, 1);
-  /* GENERAL neighbours merge; the ROW neighbour stays apart */
-  CHECK (memctx_hook_coalesce (MEMCTX_GENERAL));
-  CHECK (memctx_hook_free_runs (MEMCTX_GENERAL, 2) == gen2_before + 1);
-  CHECK (memctx_hook_free_runs (MEMCTX_GENERAL, 3) == 0);
-  /* ROW runs never merge: a slot that started a ROW run must stay a first slot (a late free reads its header) */
-  CHECK_FALSE (memctx_hook_coalesce (MEMCTX_ROW));
-  CHECK (memctx_hook_free_runs (MEMCTX_ROW, 2) == row2_before);
-  MEMCTX_BLOCK *ab = memctx_hook_global_get (MEMCTX_GENERAL, 2);
-  CHECK (ab == a);
-  /* split: one slot of the two-slot run, the rest back as a one-slot run */
-  memctx_hook_global_put (ab, MEMCTX_GENERAL, 2);
-  (void) memctx_hook_coalesce (MEMCTX_GENERAL);
-  MEMCTX_BLOCK *one = memctx_hook_global_get (MEMCTX_GENERAL, 1);
-  MEMCTX_BLOCK *two = memctx_hook_global_get (MEMCTX_GENERAL, 1);
-  CHECK ((one == a || one == b));
-  CHECK ((two == a || two == b));
-  CHECK (one != two);
-  memctx_hook_global_put (one, MEMCTX_GENERAL, 1);
-  memctx_hook_global_put (two, MEMCTX_GENERAL, 1);
-}
-
-TEST_CASE ("T14 thread final gives the cache back", "[contract]")
+TEST_CASE ("T14 thread final gives the cache to the pool", "[contract]")
 {
   backend ();
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
@@ -716,23 +710,24 @@ TEST_CASE ("T14 thread final gives the cache back", "[contract]")
   (void) memctx_alloc (g, 8000);
   memctx_delete (g);
   CHECK (tl_state.cached_bytes > 0);
-  const size_t server_cached = memctx_server_mem_cached ();
-  const size_t mine = tl_state.cached_bytes + tl_state.pending_bytes;
+  const size_t mine = tl_state.cached_bytes;
+  const MEMCTX_POOL_STATS p0 = pool ();
   memctx_thread_final (&tl_state);
   CHECK (tl_state.cached_bytes == 0);
-  CHECK (tl_state.pending_bytes == 0);
-  CHECK (memctx_server_mem_cached () == server_cached - mine);
+  CHECK (tl_state.free_size == 0);	/* the thread remembers no block of its own either */
+  /* in the pool now, free */
+  CHECK (pool ().free_bytes == p0.free_bytes + mine);
+  CHECK (pool ().mapped_bytes == pool ().free_bytes);	/* nothing is held anywhere */
   for (int k = 0; k < MEMCTX_CACHE_KINDS; k++)
     {
-      for (int n = 0; n < MEMCTX_CACHE_MAX_RUN; n++)
+      for (int n = 0; n <= MEMCTX_MAX_ORDER; n++)
 	{
 	  CHECK (tl_state.cache[k][n] == nullptr);
-	  CHECK (tl_state.pending[k][n] == nullptr);
 	}
     }
 }
 
-TEST_CASE ("T15 two threads, own contexts, shared range", "[contract]")
+TEST_CASE ("T15 two threads, own contexts, shared pool", "[contract]")
 {
   backend ();
   const size_t server0 = memctx_server_mem_allocated ();
@@ -755,7 +750,7 @@ TEST_CASE ("T15 two threads, own contexts, shared range", "[contract]")
 	  }
 	char *v = (char *) memctx_alloc (r, 1 + (i * seed) % 20000);
 	void *c = memctx_alloc (&root, 1 + (i * 7 + seed) % 12000);
-	if (v == nullptr || c == nullptr || memctx_block_of (v)->owner != r || memctx_block_of (c)->owner != &root)
+	if (v == nullptr || c == nullptr || owner_of (v) != r || owner_of (c) != &root)
 	  {
 	    bad++;
 	    break;
@@ -783,7 +778,7 @@ TEST_CASE ("T15 two threads, own contexts, shared range", "[contract]")
   CHECK (memctx_server_mem_allocated () == server0);
 }
 
-TEST_CASE ("T16 runs up to the threshold: exact length, exact accounting, pending reuse", "[contract]")
+TEST_CASE ("T16 blocks up to the threshold: the order that holds the request, exact accounting, reuse", "[contract]")
 {
   backend ();
   memctx_thread_final (&tl_state);
@@ -794,50 +789,64 @@ TEST_CASE ("T16 runs up to the threshold: exact length, exact accounting, pendin
   const size_t g0 = memctx_mem_allocated (g, false), r0 = memctx_mem_allocated (r, false);
   const size_t thread0 = tl_state.mem_allocated, server0 = memctx_server_mem_allocated ();
 
-  /* 72 + 8 + 200 KiB: 4 slots, not rounded up */
+  /* 72 + 8 + 200 KiB: a block of 256 KiB */
   void *m = memctx_alloc (g, (size_t) 200 << 10);
   REQUIRE (m != nullptr);
-  CHECK (memctx_block_of (m)->nslots == 4);
-  CHECK (memctx_mem_allocated (g, false) == g0 + 4 * MEMCTX_SLOT_SIZE);
-  /* 1 MiB, the threshold: header and chunk header make 17 slots */
+  CHECK (order_of (m) == 6);
+  CHECK (memctx_mem_allocated (g, false) == g0 + 256 * KIB);
+  /* 1 MiB, the threshold: with its headers past the largest block -- a segment of its own, one page more */
+  const size_t own = BYPASS + MEMCTX_PAGE_SIZE;
   void *a = memctx_alloc (g, BYPASS);
   REQUIRE (a != nullptr);
   memset (a, 3, BYPASS);
-  CHECK (memctx_block_of (a)->nslots == 17);
-  CHECK (memctx_mem_allocated (g, false) == g0 + 21 * MEMCTX_SLOT_SIZE);
-  /* a ROW request of 1 MiB: 64 + 1 MiB, 17 slots of the ROW kind */
+  CHECK (order_of (a) == MEMCTX_ORDER_DEDICATED);
+  CHECK (block_of (a)->bytes == own);
+  CHECK (memctx_mem_allocated (g, false) == g0 + 256 * KIB + own);
+  /* a ROW request of 1 MiB: 64 + 1 MiB, a segment of the ROW kind */
   void *ra = memctx_alloc (r, BYPASS);
   REQUIRE (ra != nullptr);
-  CHECK (memctx_block_of (ra)->nslots == 17);
-  CHECK (memctx_block_of (ra)->kind == MEMCTX_ROW);
-  CHECK (memctx_block_of (ra) != memctx_block_of (a));
-  CHECK (memctx_mem_allocated (r, false) == r0 + 17 * MEMCTX_SLOT_SIZE);
-  /* the thread and the server count the run bytes, nothing more */
-  CHECK (tl_state.mem_allocated == thread0 + 38 * MEMCTX_SLOT_SIZE);
-  CHECK (memctx_server_mem_allocated () == server0 + 38 * MEMCTX_SLOT_SIZE);
+  CHECK (order_of (ra) == MEMCTX_ORDER_DEDICATED);
+  CHECK (block_of (ra)->kind == MEMCTX_ROW);
+  CHECK (memctx_is_row_ptr (ra));
+  CHECK (memctx_is_row_ptr ((char *) ra + BYPASS - 1));
+  CHECK (block_of (ra) != block_of (a));
+  CHECK (memctx_mem_allocated (r, false) == r0 + own);
+  /* the thread and the server count the blocks' bytes, nothing more */
+  CHECK (tl_state.mem_allocated == thread0 + 256 * KIB + 2 * own);
+  CHECK (memctx_server_mem_allocated () == server0 + 256 * KIB + 2 * own);
 
-  /* released: 17 slots do not fit the 4 slot kept cap, so the run waits on the pending list, still writable */
-  const size_t pending0 = tl_state.pending_bytes;
+  /* released: a dedicated block is not the thread's to keep -- it waits in the pool, still mapped */
+  const size_t cached0 = tl_state.cached_bytes;
+  const MEMCTX_POOL_STATS p0 = pool ();
   memctx_free (a);
-  CHECK (tl_state.pending_bytes == pending0 + 17 * MEMCTX_SLOT_SIZE);
-  CHECK (memctx_block_of (a)->kind == MEMCTX_GENERAL);
-  CHECK (memctx_mem_allocated (g, false) == g0 + 4 * MEMCTX_SLOT_SIZE);
-  /* a request of the same run length takes it back without the range */
-  void *b = memctx_alloc (g, BYPASS - 16);	/* still 17 slots */
+  CHECK (tl_state.cached_bytes == cached0);
+  CHECK (went_back (a));
+  CHECK (pool ().resident_bytes == p0.resident_bytes + own);
+  CHECK (memctx_mem_allocated (g, false) == g0 + 256 * KIB);
+  /* a request of the same pages takes it back */
+  void *b = memctx_alloc (g, BYPASS - 16);
   CHECK (b == a);
-  CHECK (tl_state.pending_bytes == pending0);
+  CHECK (pool ().resident_bytes == p0.resident_bytes);
+  CHECK (pool ().maps == p0.maps);
   memctx_free (b);
+  /* a buddy block the thread keeps is the next request's of its order */
   memctx_free (m);
+  CHECK (tl_state.cached_bytes == cached0 + 256 * KIB);
+  void *m2 = memctx_alloc (g, (size_t) 150 << 10);
+  CHECK (m2 == m);
+  CHECK (tl_state.cached_bytes == cached0);
+  memctx_free (m2);
   memctx_delete (g);
-  /* the end of the query: the pending runs go back, their headers with their pages */
+  /* the end of the query: the dedicated segments go back to the system (the GENERAL one unmapped, the ROW one its
+   * pages only) */
   memctx_thread_trim (&tl_state);
-  CHECK (tl_state.pending_bytes == 0);
-    CHECK (went_back (a));
+  CHECK_FALSE (memctx_owns_ptr (a));
+  CHECK (memctx_is_row_ptr (ra));
   CHECK (memctx_server_mem_allocated () == server0 - thread0);	/* g and r held every block of the thread */
   clean_thread ();
 }
 
-TEST_CASE ("T17 above the threshold: refused, counted; a longer run goes back at once", "[contract]")
+TEST_CASE ("T17 above the threshold: refused, counted; a dedicated block goes to the pool at once", "[contract]")
 {
   backend ();
   CHECK (memctx_Bypass_size == BYPASS);
@@ -865,166 +874,31 @@ TEST_CASE ("T17 above the threshold: refused, counted; a longer run goes back at
   REQUIRE (v != nullptr);
   memset (v, 7, 50000);
   CHECK (memctx_realloc (g, v, BYPASS + 1) == nullptr);
-  CHECK (memctx_block_of (v)->owner == g);
+  CHECK (owner_of (v) == g);
   CHECK (v[49999] == 7);
   memctx_free (v);
 
-  /* the threshold raised (the parameter allows up to 16 MiB): a 2 MiB request takes 33 slots, more than any cache
-   * holds, and its release gives the run back to the system at once instead of keeping or queueing it */
+  /* the threshold raised (the parameter allows up to 16 MiB): a 2 MiB request takes a segment of its own, and its
+   * release gives it to the pool at once -- the thread keeps none of it */
   memctx_Bypass_size = (size_t) 4 << 20;
-  const size_t pending0 = tl_state.pending_bytes, cached0 = tl_state.cached_bytes;
+  const size_t cached0 = tl_state.cached_bytes;
+  const MEMCTX_POOL_STATS p0 = pool ();
   void *big = memctx_alloc (g, (size_t) 2 << 20);
   memctx_Bypass_size = BYPASS;
   REQUIRE (big != nullptr);
   memset (big, 9, (size_t) 2 << 20);
-  MEMCTX_BLOCK *bb = memctx_block_of (big);
-  CHECK (bb->nslots == 33);
-  CHECK (tl_state.mem_allocated == held + 33 * MEMCTX_SLOT_SIZE);
+  CHECK (order_of (big) == MEMCTX_ORDER_DEDICATED);
+  const size_t own = ((size_t) 2 << 20) + MEMCTX_PAGE_SIZE;	/* 80 bytes of headers: one page more */
+  CHECK (tl_state.mem_allocated == held + own);
+  CHECK (pool ().dedicated == p0.dedicated + 1);
   memctx_free (big);
-    CHECK (went_back (bb));
-  CHECK (tl_state.pending_bytes == pending0);
+  CHECK (went_back (big));
   CHECK (tl_state.cached_bytes == cached0);
   CHECK (tl_state.mem_allocated == held);
   memctx_delete (g);
   memctx_thread_trim (&tl_state);
-  clean_thread ();
-}
-
-TEST_CASE ("T18 pending runs flush past 64 MiB down to 32 MiB, oldest first", "[contract]")
-{
-  backend ();
-  memctx_thread_final (&tl_state);
-  MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
-  REQUIRE (g != nullptr);
-  std::vector<void *> v;
-  for (int i = 0; i < 80; i++)
-    {
-      v.push_back (memctx_alloc (g, BYPASS));	/* 80 runs of 17 slots */
-      REQUIRE (v.back () != nullptr);
-    }
-  for (void *x : v)
-    {
-      memctx_free (x);
-      CHECK (tl_state.pending_bytes <= MEMCTX_PENDING_FLUSH_BYTES);
-    }
-  int zeroed = 0;
-  for (void *x : v)
-    {
-            zeroed += went_back (x) ? 1 : 0;
-    }
-  /* none fits the 4 slot kept cap; the 61st pending run passed 64 MiB: the oldest 31 went back, leaving 30 runs (at
-   * most 32 MiB), and the last 19 frees added theirs */
-  CHECK (zeroed == 31);
-  for (int i = 0; i < 31; i++)
-    {
-            CHECK (went_back (v[i]));
-    }
-    CHECK (!went_back (v[31]));
-  CHECK (tl_state.pending_bytes == 49 * 17 * MEMCTX_SLOT_SIZE);
-  memctx_delete (g);
-  memctx_thread_trim (&tl_state);
-  CHECK (tl_state.pending_bytes == 0);
-    CHECK (went_back (v[79]));
-  clean_thread ();
-}
-
-/* a pending list read from both ends: the same runs, in opposite orders, and the tail where the head's chain ends */
-static bool
-pending_consistent (int k, int b, size_t *count)
-{
-  std::vector<const MEMCTX_BLOCK *> fwd, back;
-  for (const MEMCTX_BLOCK *blk = tl_state.pending[k][b]; blk != nullptr && fwd.size () < 100000; blk = blk->next)
-    {
-      fwd.push_back (blk);
-    }
-  for (const MEMCTX_BLOCK *blk = tl_state.pending_tail[k][b]; blk != nullptr && back.size () < 100000; blk = blk->prev)
-    {
-      back.push_back (blk);
-    }
-  *count = fwd.size ();
-  if (fwd.size () != back.size ())
-    {
-      return false;
-    }
-  for (size_t i = 0; i < fwd.size (); i++)
-    {
-      if (fwd[i] != back[fwd.size () - 1 - i])
-	{
-	  return false;
-	}
-    }
-  return true;
-}
-
-TEST_CASE ("T22 a pending list gives its newest run for reuse and its oldest to the system, from its two ends",
-	   "[contract]")
-{
-  backend ();
-  memctx_thread_final (&tl_state);
-  MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
-  REQUIRE (g != nullptr);
-  /* 2,000 one-slot blocks (125 MiB): the review's case (r4924474659) -- past the 4 slot kept cap they all go pending,
-   * and the list was walked to its end for each run that went back */
-  std::vector<void *> v;
-  for (int i = 0; i < 2000; i++)
-    {
-      v.push_back (memctx_alloc (g, 40000));
-      REQUIRE (v.back () != nullptr);
-    }
-  size_t n = 0;
-  for (size_t i = 0; i < v.size (); i++)
-    {
-      memctx_free (v[i]);
-    }
-  /* the partial flushes (past 64 MiB, down to 32) took the oldest: the runs freed last are the ones still pending */
-  CHECK (pending_consistent (MEMCTX_GENERAL - 1, 0, &n));
-  CHECK (n * MEMCTX_SLOT_SIZE == tl_state.pending_bytes);
-  CHECK (tl_state.pending_bytes <= MEMCTX_PENDING_FLUSH_BYTES);
-  CHECK (tl_state.pending[MEMCTX_GENERAL - 1][0] == memctx_block_of (v[1999]));
-  CHECK (memctx_ptr_slot (v[1999]) == (MEMCTX_GENERAL | MEMCTX_SLOT_HEAD));
-    CHECK (went_back (v[4]));	/* v[0..3] fill the kept cap */
-  const MEMCTX_BLOCK *oldest = tl_state.pending_tail[MEMCTX_GENERAL - 1][0];
-  REQUIRE (oldest != nullptr);
-  CHECK (oldest->next == nullptr);
-
-  /* reuse takes the head (the run released last), and leaves the list whole; the kept runs go first */
-  std::vector<void *> again;
-  for (int i = 0; i < 4 + 3; i++)
-    {
-      again.push_back (memctx_alloc (g, 40000));
-    }
-  CHECK (memctx_block_of (again[4]) == memctx_block_of (v[1999]));
-  CHECK (memctx_block_of (again[5]) == memctx_block_of (v[1998]));
-  CHECK (memctx_block_of (again[6]) == memctx_block_of (v[1997]));
-  CHECK (pending_consistent (MEMCTX_GENERAL - 1, 0, &n));
-  CHECK (tl_state.pending_tail[MEMCTX_GENERAL - 1][0] == oldest);
-  /* a list emptied from its head has no tail left, and takes runs again */
-  const size_t left = n;
-  for (size_t i = 0; i < left; i++)
-    {
-      again.push_back (memctx_alloc (g, 40000));
-    }
-  CHECK (tl_state.pending[MEMCTX_GENERAL - 1][0] == nullptr);
-  CHECK (tl_state.pending_tail[MEMCTX_GENERAL - 1][0] == nullptr);
-  CHECK (tl_state.pending_bytes == 0);
-  CHECK (memctx_block_of (again.back ()) == oldest);
-  for (void *x : again)
-    {
-      memctx_free (x);
-    }
-  CHECK (pending_consistent (MEMCTX_GENERAL - 1, 0, &n));
-  CHECK (n == again.size () - 4);
-  /* the trim empties it from the tail */
-  memctx_delete (g);
-  memctx_thread_trim (&tl_state);
-  CHECK (tl_state.pending_bytes == 0);
-  CHECK (pending_consistent (MEMCTX_GENERAL - 1, 0, &n));
-  CHECK (n == 0);
-  CHECK (tl_state.pending_tail[MEMCTX_GENERAL - 1][0] == nullptr);
-  /* thread_final moves the kept runs to the pending lists and flushes them all */
-  memctx_thread_final (&tl_state);
-  CHECK (tl_state.cached_bytes == 0);
-  CHECK (tl_state.pending_tail[MEMCTX_GENERAL - 1][0] == nullptr);
+  CHECK (pool ().dedicated == p0.dedicated);	/* unmapped at the trim */
+  CHECK_FALSE (memctx_owns_ptr (big));
   clean_thread ();
 }
 
@@ -1036,15 +910,16 @@ TEST_CASE ("T19 the threshold fits a context, usable size", "[contract]")
   REQUIRE ((g && r));
   void *at = memctx_alloc (g, BYPASS);
   REQUIRE (at != nullptr);
-  CHECK (memctx_block_of (at)->nslots == 17);
-  CHECK (memctx_usable_size (at) == 17 * MEMCTX_SLOT_SIZE - MEMCTX_LARGE_CHUNK_OFFSET - MEMCTX_CHUNK_HEADER_SIZE);
+  CHECK (order_of (at) == MEMCTX_ORDER_DEDICATED);
+  CHECK (memctx_usable_size (at)
+	 == BYPASS + MEMCTX_PAGE_SIZE - MEMCTX_LARGE_CHUNK_OFFSET - MEMCTX_CHUNK_HEADER_SIZE);
   CHECK (memctx_usable_size (at) >= BYPASS);
   memctx_free (at);
 
   void *s = memctx_alloc (g, 100);
   CHECK (memctx_usable_size (s) == 136);	/* the class that holds 128 bytes and 8 more */
   void *l = memctx_alloc (g, 20000);
-  CHECK (memctx_usable_size (l) == MEMCTX_SLOT_SIZE - MEMCTX_LARGE_CHUNK_OFFSET - MEMCTX_CHUNK_HEADER_SIZE);
+  CHECK (memctx_usable_size (l) == 32 * KIB - MEMCTX_LARGE_CHUNK_OFFSET - MEMCTX_CHUNK_HEADER_SIZE);
   char *x = (char *) memctx_alloc (r, 40);
   (void) memctx_alloc (r, 24);
   CHECK (memctx_usable_size (x) == 48 + 32);	/* up to the bump pointer: its own 48 bytes and the next 32 */
@@ -1082,7 +957,7 @@ TEST_CASE ("T20 a row request whose rounding wraps is refused", "[contract]")
   clean_thread ();
 }
 
-TEST_CASE ("T21 the slot states tell what an address is without reading it", "[contract]")
+TEST_CASE ("T21 the page states tell what an address is without reading it", "[contract]")
 {
   backend ();
   memctx_thread_final (&tl_state);
@@ -1091,50 +966,55 @@ TEST_CASE ("T21 the slot states tell what an address is without reading it", "[c
   REQUIRE ((g && r));
   void *pg = memctx_alloc (g, 100);
   void *pr = memctx_alloc (r, 100);
-  void *big = memctx_alloc (g, 100000);	/* a run of two slots */
+  void *big = memctx_alloc (g, 100000);	/* a block of 128 KiB */
   REQUIRE ((pg && pr && big));
-  MEMCTX_BLOCK *gblk = memctx_block_of (pg);
+  MEMCTX_BLOCK *gblk = block_of (pg);
+  const int HEAD = MEMCTX_PAGE_HEAD, INNER = MEMCTX_PAGE_INNER, STATE = MEMCTX_PAGE_STATE_MASK;
 
-  CHECK (memctx_ptr_slot (pg) == (MEMCTX_GENERAL | MEMCTX_SLOT_HEAD));
-  CHECK (memctx_ptr_slot (pr) == (MEMCTX_ROW | MEMCTX_SLOT_HEAD));
-  CHECK (memctx_ptr_slot (big) == (MEMCTX_GENERAL | MEMCTX_SLOT_HEAD));
-  CHECK (memctx_ptr_slot ((char *) memctx_block_of (big) + MEMCTX_SLOT_SIZE) == MEMCTX_GENERAL);	/* inside the run */
+  CHECK (memctx_ptr_page (pg) == (HEAD | 1));
+  CHECK (memctx_ptr_page (pr) == (MEMCTX_PAGE_ROW | HEAD | 1));
+  CHECK (memctx_ptr_page (big) == (HEAD | 5));
+  CHECK (memctx_ptr_page ((char *) big + 70000) == (INNER | 5));	/* inside the block */
+  CHECK (memctx_ptr_page ((char *) gblk + 4096) == (INNER | 1));
   CHECK (memctx_is_row_ptr (pr));
   CHECK_FALSE (memctx_is_row_ptr (pg));
   int local = 0;
-  CHECK (memctx_ptr_slot (&local) == MEMCTX_SLOT_OUTSIDE);
-  CHECK (memctx_ptr_slot (nullptr) == MEMCTX_SLOT_OUTSIDE);
-  CHECK (memctx_ptr_slot (memctx_Range_end) == MEMCTX_SLOT_OUTSIDE);
+  CHECK (memctx_ptr_page (&local) == MEMCTX_PAGE_OUTSIDE);
+  CHECK (memctx_ptr_page (nullptr) == MEMCTX_PAGE_OUTSIDE);
 
-  /* the header's words a free compares: the holding thread, the holding context's epoch */
-  CHECK (memctx_block_thread (gblk) == &tl_state);
-  CHECK (gblk->epoch == g->epoch);
-  CHECK (memctx_block_of (pr)->epoch == r->epoch);
+  /* the head's words a free compares: the holding thread, and the context it then reads the epoch of */
+  CHECK (MEMCTX_ATOMIC_LOAD (&gblk->head->owner) == &tl_state);
+  CHECK (gblk->head->ctx == g);
+  CHECK (block_of (pr)->head->ctx == r);
   CHECK (memctx_ptr_is_live (&tl_state, pg));
   CHECK (memctx_ptr_is_live (&tl_state, pr));
+  /* an address inside the large chunk is not the chunk: not live, whatever its bytes are */
+  memset (big, 0, 100000);
+  CHECK_FALSE (memctx_ptr_is_live (&tl_state, (char *) big + 70000));
 
-  /* a reset gives the context a new epoch, and the block it keeps follows */
+  /* a reset gives the context a new epoch: a chunk of the older one is not live, though its block is still held */
   const uint32_t epoch = g->epoch;
   memctx_reset (g);
   CHECK (g->epoch != epoch);
-  CHECK (gblk->epoch == g->epoch);
-  CHECK (memctx_block_thread (gblk) == &tl_state);
-  CHECK_FALSE (memctx_ptr_is_live (&tl_state, pg));	/* a chunk of the older epoch */
+  CHECK (MEMCTX_ATOMIC_LOAD (&gblk->head->owner) == &tl_state);
+  CHECK_FALSE (memctx_ptr_is_live (&tl_state, pg));
 
-  /* released: no thread holds the blocks; a slot keeps its kind whatever becomes of its run */
+  /* released: the thread holds the blocks in its cache, no context does; a page keeps its kind */
   memctx_delete (g);
   memctx_delete (r);
-  CHECK (memctx_block_thread (gblk) == nullptr);
-  CHECK ((memctx_ptr_slot (pg) & MEMCTX_SLOT_KIND_MASK) == MEMCTX_GENERAL);
-  CHECK ((memctx_ptr_slot (pr) & MEMCTX_SLOT_KIND_MASK) == MEMCTX_ROW);
+  CHECK (MEMCTX_ATOMIC_LOAD (&gblk->head->owner) == nullptr);
+  CHECK ((memctx_ptr_page (pg) & STATE) == HEAD);
+  CHECK ((memctx_ptr_page (pr) & MEMCTX_PAGE_ROW) != 0);
+  CHECK_FALSE (memctx_ptr_is_live (&tl_state, pg));
+  CHECK_FALSE (memctx_ptr_is_live (&tl_state, pr));
 
-  /* back to the system: the slots start no run, their kind stays */
+  /* to the pool: no page of them is held, their kind stays */
   memctx_thread_final (&tl_state);
-  CHECK (memctx_ptr_slot (pg) == (MEMCTX_GENERAL | MEMCTX_SLOT_FREE));
-  CHECK (memctx_ptr_slot (pr) == (MEMCTX_ROW | MEMCTX_SLOT_FREE));
-  CHECK (memctx_ptr_slot (big) == (MEMCTX_GENERAL | MEMCTX_SLOT_FREE));
-  /* every slot of a run the range holds free says so, not its first only */
-  CHECK (memctx_ptr_slot ((char *) memctx_block_of (big) + MEMCTX_SLOT_SIZE) == (MEMCTX_GENERAL | MEMCTX_SLOT_FREE));
+  CHECK (went_back (pg));
+  CHECK (went_back (pr));
+  CHECK (went_back (big));
+  CHECK (went_back ((char *) big + 70000));
+  CHECK ((memctx_ptr_page (pg) & MEMCTX_PAGE_ROW) == 0);
   CHECK (memctx_is_row_ptr (pr));
   CHECK_FALSE (memctx_ptr_is_live (&tl_state, pg));
   CHECK_FALSE (memctx_ptr_is_live (&tl_state, pr));
@@ -1148,56 +1028,33 @@ TEST_CASE ("T21 the slot states tell what an address is without reading it", "[c
   memctx_free (big);
   CHECK (memctx_foreign_free_count () == refused + 2);
 
-  /* an address in a slot the range never handed out: nothing there is readable, and nothing is read */
-  char *never = memctx_Range_end - MEMCTX_SLOT_SIZE + 128;
-  if (memctx_ptr_slot (never) == 0)
+  /* an address no segment holds: nothing there is the backend's, and nothing is read */
+  char *never = (char *) ((uintptr_t) 0x7f0000000000ULL - 4096 + 128);
+  if (memctx_ptr_page (never) == MEMCTX_PAGE_OUTSIDE)
     {
       CHECK_FALSE (memctx_is_row_ptr (never));
       CHECK_FALSE (memctx_ptr_is_live (&tl_state, never));
       CHECK_FALSE (memctx_free_checked (&tl_state, never));
       CHECK (memctx_foreign_free_count () == refused + 3);
     }
-  else
-    {
-      WARN ("the last slot of the range was handed out: the never-handed-out check is skipped");
-    }
   clean_thread ();
 }
 
-/* the access the address space gives at an address: 'w' writable, '-' none, '?' not mapped (/proc/self/maps) */
-static char
-access_at (const void *p)
-{
-  FILE *fp = fopen ("/proc/self/maps", "r");
-  char line[512], result = '?';
-  REQUIRE (fp != nullptr);
-  while (fgets (line, sizeof (line), fp) != nullptr)
-    {
-      unsigned long lo, hi;
-      char perms[8];
-      if (sscanf (line, "%lx-%lx %7s", &lo, &hi, perms) == 3 && (uintptr_t) p >= lo && (uintptr_t) p < hi)
-	{
-	  result = (perms[1] == 'w') ? 'w' : '-';
-	  break;
-	}
-    }
-  fclose (fp);
-  return result;
-}
-
-TEST_CASE ("T23 the idle top of the writable part goes back to the system, and comes back when asked", "[contract]")
+TEST_CASE ("T23 a spike's memory goes back to the system, and comes again when asked", "[contract]")
 {
   /* review r4924474677: what the range made writable stayed so (the commit count and the core dump at their
    * highest) however idle the server became */
   backend ();
   memctx_thread_final (&tl_state);
-  const size_t KEEP = 256;	/* MEMCTX_TRIM_KEEP_SLOTS: 16 MiB stay writable above the highest slot in use */
+  (void) memctx_pool_trim (0);
+  memctx_thread_trim_slow (&tl_state);
+  const MEMCTX_POOL_STATS idle = pool ();
   MEMCTX *low = memctx_create (nullptr, "low", MEMCTX_GENERAL, nullptr);
   MEMCTX *g = memctx_create (nullptr, "spike", MEMCTX_GENERAL, nullptr);
   MEMCTX *r = memctx_create (nullptr, "spike_row", MEMCTX_ROW, nullptr);
   REQUIRE ((low != nullptr && g != nullptr && r != nullptr));
 
-  /* a spike: 96 MiB of GENERAL runs and 32 MiB of ROW blocks, all written */
+  /* a spike: 96 MiB of GENERAL blocks and 32 MiB of ROW blocks, all written */
   std::vector<char *> runs;
   for (int i = 0; i < 96; i++)
     {
@@ -1214,41 +1071,32 @@ TEST_CASE ("T23 the idle top of the writable part goes back to the system, and c
       p[0] = 'r';
       rows.push_back (p);
     }
-  const size_t committed_high = memctx_hook_committed ();
-  const size_t hwm = memctx_hook_hwm ();
-  REQUIRE (committed_high >= hwm);
+  const MEMCTX_POOL_STATS high = pool ();
+  CHECK (high.mapped_bytes >= idle.mapped_bytes + ((size_t) 100 << 20));
   char *top_general = runs.back ();
   char *top_row = rows.back ();
-  REQUIRE (access_at (top_row) == 'w');
 
-  /* the spike ends: the contexts go and the query's end returns their runs.  The runs the thread keeps for its
-   * next query (its cache: the blocks released first, the newest) are still its own, wherever they lie: the range
-   * stays writable up to the highest slot a thread holds, never less */
+  /* the spike ends: the contexts go, and the query's end gives back what the pool has free past its allowance */
   memctx_delete (g);
   memctx_delete (r);
   memctx_thread_trim (&tl_state);
-  CHECK (memctx_hook_committed () >= memctx_hook_held_top ());
-  /* the thread's entry goes back to its pool (an idle worker retires): its cache goes back, and the top of the
-   * range with it */
+  CHECK (pool ().resident_bytes <= (size_t) 16 << 20);
+  CHECK (tl_state.cached_bytes <= CACHE_CAP);
+  /* the thread's entry goes back to its pool (an idle worker retires): its cache goes to the pool too */
   memctx_thread_release (&tl_state);
-  const size_t committed_low = memctx_hook_committed ();
-  const size_t held_top = memctx_hook_held_top ();
-  CHECK (committed_low < committed_high);
-  CHECK (committed_high - committed_low >= 96 * 16);	/* most of the 128 MiB */
-  CHECK (committed_low % 64 == 0);	/* whole commit steps */
-  CHECK (memctx_hook_hwm () == hwm);	/* the slots keep their kinds: nothing is handed out anew */
-  /* what stays writable: up to the highest slot a thread holds (the low context's) and the slack above it */
-  CHECK (held_top >= 1);
-  CHECK (committed_low >= held_top);
-  CHECK (committed_low <= held_top + KEEP + 64);
-  if ((size_t) ((top_row - memctx_Range_start) >> MEMCTX_SLOT_SHIFT) >= committed_low)
-    {
-      CHECK (access_at (top_row) == '-');	/* mapped, without access: off the commit count */
-    }
-  CHECK (access_at (memctx_Range_start) == 'w');
-  CHECK (access_at (memctx_Range_end) == 'w');	/* the slot states are not part of it */
+  const MEMCTX_POOL_STATS low_tide = pool ();
+  CHECK (low_tide.resident_bytes <= (size_t) 16 << 20);
+  /* the GENERAL segments left with nothing of the server's are unmapped: the address space and the commit count go
+   * down with them (a ROW segment stays mapped, its pages gone) */
+  CHECK (low_tide.unmaps > high.unmaps);
+  CHECK (low_tide.mapped_bytes < high.mapped_bytes);
+  /* everything given back: one GENERAL segment stays, and the ROW ones */
+  (void) memctx_pool_trim (0);
+  memctx_thread_trim_slow (&tl_state);
+  CHECK (pool ().resident_bytes == 0);
 
-  /* a late free of a value up there is settled by the slot states: the slot is not read (it would fault) */
+  /* a late free of a value up there is settled by the page map and the page states: nothing is read (the GENERAL
+   * address may not be mapped any more) */
   const uint64_t refused = memctx_foreign_free_count ();
   const int checks = g_check_failed.load ();
   memctx_free (top_row);	/* a row value: nothing to do */
@@ -1264,7 +1112,7 @@ TEST_CASE ("T23 the idle top of the writable part goes back to the system, and c
   CHECK (g_check_failed.load () == checks);
 #endif
 
-  /* the next spike takes the same runs: the range is writable up to them again, and they read zero */
+  /* the next spike gets memory again, and it reads zero */
   g = memctx_create (nullptr, "spike2", MEMCTX_GENERAL, nullptr);
   REQUIRE (g != nullptr);
   size_t nonzero = 0;
@@ -1277,28 +1125,32 @@ TEST_CASE ("T23 the idle top of the writable part goes back to the system, and c
       memset (p, 0x44, BYPASS - 4096);
       runs.push_back (p);
     }
-  CHECK (memctx_hook_committed () > committed_low);
-  CHECK (memctx_hook_committed () <= committed_high);
-  CHECK (memctx_hook_hwm () == hwm);	/* no fresh slot was needed */
-#if defined (NDEBUG)
-  CHECK (nonzero == 0);		/* (a debug build fills what a context lets go) */
-#endif
+  CHECK (pool ().mapped_bytes > low_tide.mapped_bytes);
+  CHECK (nonzero == 0);
 
-  /* give and take at random, with trims in between: a slot a thread holds never loses its access (a write to one
-   * that did would end the test) */
+  /* give and take at random, with trims in between: a block a thread holds never loses its memory (a write to one
+   * that did would end the test, or lose its bytes) */
   std::mt19937 rng (4924474677u);
   MEMCTX *rr = memctx_create (nullptr, "mix_row", MEMCTX_ROW, nullptr);
   REQUIRE (rr != nullptr);
+  std::vector<size_t> sizes (runs.size (), BYPASS - 4096);
+  for (char *p:runs)
+    {
+      p[0] = 2;
+      p[BYPASS - 4097] = 3;
+    }
   for (int step = 0; step < 4000; step++)
     {
       const unsigned what = rng () % 100;
       if (what < 40 && !runs.empty ())
 	{
 	  const size_t i = rng () % runs.size ();
-	  runs[i][0] = 1;
+	  REQUIRE ((runs[i][0] == 2 && runs[i][sizes[i] - 1] == 3));
 	  memctx_free (runs[i]);
 	  runs[i] = runs.back ();
+	  sizes[i] = sizes.back ();
 	  runs.pop_back ();
+	  sizes.pop_back ();
 	}
       else if (what < 75)
 	{
@@ -1309,6 +1161,7 @@ TEST_CASE ("T23 the idle top of the writable part goes back to the system, and c
 	      p[0] = 2;
 	      p[size - 1] = 3;
 	      runs.push_back (p);
+	      sizes.push_back (size);
 	    }
 	}
       else if (what < 90)
@@ -1323,14 +1176,19 @@ TEST_CASE ("T23 the idle top of the writable part goes back to the system, and c
 	{
 	  memctx_reset (rr);
 	}
-      else
+      else if (what < 98)
 	{
 	  memctx_thread_trim (&tl_state);
 	}
+      else
+	{
+	  (void) memctx_pool_trim (0);
+	  memctx_thread_trim_slow (&tl_state);
+	}
     }
-  for (char *p : runs)
+  for (size_t i = 0; i < runs.size (); i++)
     {
-      p[0] = 5;			/* every run still held is still writable */
+      CHECK ((runs[i][0] == 2 && runs[i][sizes[i] - 1] == 3));	/* every block still held kept its bytes */
     }
   memctx_delete (rr);
   memctx_delete (g);
@@ -1339,8 +1197,12 @@ TEST_CASE ("T23 the idle top of the writable part goes back to the system, and c
   l[0] = 1;
   memctx_delete (low);
   memctx_thread_final (&tl_state);
-  /* nothing held: the writable part is the slack at most */
-  CHECK (memctx_hook_committed () <= KEEP + 64);
+  (void) memctx_pool_trim (0);
+  memctx_thread_trim_slow (&tl_state);
+  /* nothing held: nothing of the server's is left in the pool */
+  CHECK (pool ().resident_bytes == 0);
+  /* (a ROW segment of its own, T16's, stays mapped whatever happens: it was there before the spike too) */
+  CHECK (pool ().mapped_bytes - pool ().free_bytes == idle.mapped_bytes - idle.free_bytes);
   clean_thread ();
 }
 

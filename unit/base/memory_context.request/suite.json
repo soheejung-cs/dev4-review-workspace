@@ -45,7 +45,8 @@
    "54cf293bd + mut_no_owner_check.diff(release, \"Q4 another*\"): Q4 FAIL(test.cpp:319~321)",
    "54cf293bd + mut_no_epoch_check.diff(release): Q2·Q3 FAIL",
    "09b45889b(수정 전)에는 Q4b 가 컴파일되지 않는다(memctx_block_thread 없음) — 수정 전 코드는 ctx->ts 를 읽어 이 케이스에서 SIGSEGV 가 난다(정적 확인)",
-   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release 12/12·debug 13/13 PASS. memctx_cgroup_limit () 본체(os::cgroup 로 마운트·그룹을 얻는 부분)는 단위 바이너리가 libstdc++fs 를 링크하지 않아 여기서 돌리지 않는다 — .50 에서 따로 빌드해 68719476736(컨테이너 한도 64GiB) 확인"
+   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release 12/12·debug 13/13 PASS. memctx_cgroup_limit () 본체(os::cgroup 로 마운트·그룹을 얻는 부분)는 단위 바이너리가 libstdc++fs 를 링크하지 않아 여기서 돌리지 않는다 — .50 에서 따로 빌드해 68719476736(컨테이너 한도 64GiB) 확인",
+   "8933f977c(재설계 백엔드): release 12/12 · debug 13/13 PASS — Q6 은 pending 대신 풀(스레드 캐시→풀, 서버 카운터 = 풀 상주량), Q9 에서 memctx_reserve_compute 삭제, Q4b 는 머리 기술자의 owner 워드"
   ]
  }
 }

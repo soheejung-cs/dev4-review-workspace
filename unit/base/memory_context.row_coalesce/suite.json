@@ -1,28 +1,29 @@
 {
- "name": "CBRD-28848 1단계 결함 D1(TLA+ backend_latefree) — 범위가 소진되면 ROW 런은 병합하지 않는다: GENERAL·ROW 1슬롯 런으로 64MiB 범위를 다 쓰고 모두 반환(캐시 0·trim) 뒤 2슬롯 ROW 값은 옛 ROW 첫 슬롯을 안쪽에 품지 않음(또는 거절), 그 값을 0x01 로 채워도 옛 행 값의 슬롯 헤더는 ROW/0 이고 늦은 해제는 무동작; 2슬롯 GENERAL 청크는 GENERAL 병합으로 받음 + C3(PR#9229 리뷰 r4924474585): 병합된 2슬롯 GENERAL 런이 품은 옛 1슬롯 런의 주소 — 새 청크를 0x01 로 채워도 늦은 free·is_live·realloc 은 슬롯 상태만 보고 거절·집계, 새 청크 바이트 불변 + 12-15 C4(G2-04): 범위 고갈 거절을 첫 번째와 2의 거듭제곱 번째에만 로그(release 포함), GENERAL 런이 돌아오기 전에는 병합을 다시 하지 않음",
+ "name": "CBRD-28848 PR#9229 재설계 — 블록이 병합돼도 늦은 free 는 무해: C1 ROW 블록도 병합(버디)되고 옛 행 값의 늦은 free 는 무동작·무집계(새 값 0x01 바이트 불변), C2 GENERAL 블록은 놓일 때 병합(32 KiB 64개 → 같은 차수의 빈 블록이 남지 않음, 128 KiB 청크가 옛 청크 자리 위에), C3 (리뷰 r4924474585) 병합된 블록 안쪽의 옛 주소에 대한 free·liveness·realloc 은 페이지 상태·머리 기술자로 거절+집계(블록 바이트를 헤더로 읽지 않음), C4 (G2-04) 시스템이 세그먼트를 주지 않을 때 거절·로그는 1,2,4,… 번째에만·다시 주면 곧바로 서비스",
  "file": "src/base/memory_context.c",
  "mode": "server",
  "seams": [
   "memctx_get_thread_state",
   "memctx_check_failed",
   "memctx_debug_log_bypass",
-  "memctx_log_refusal"
+  "memctx_log_refusal",
+  "memctx_os_map"
  ],
  "appendix": "hooks.cpp",
  "test": "test.cpp",
  "extra": [],
  "requires": [
-  "memctx_coalesce",
+  "memctx_pool_get",
+  "memctx_buddy_free",
   "memctx_initialize_backend",
-  "memctx_ptr_slot",
   "memctx_thread_trim",
   "memctx_log_refusal"
  ],
  "watch": [
   "src/base/memory_context.h"
  ],
- "fakes": "memctx_get_thread_state(thread_local 상태), memctx_check_failed(횟수), memctx_debug_log_bypass(로그 없음). 그 밖은 실코드: memory_context.c(대상 TU) — 범위 64MiB(memctx_reserve_size 최소, 1024 슬롯)·스레드 캐시 0·bypass 1MiB 를 프로세스에 한 번. hooks.cpp 는 남은 새 슬롯 수·범위 슬롯 수만 읽는다.",
- "note": "C1·C2 는 순서대로 돈다(C2 는 C1 이 돌려준 GENERAL 런을 쓴다). 수정 전(3ca889a4b)에는 C1 FAIL — 2슬롯 ROW 런이 옛 ROW 첫 슬롯을 안쪽에 품고(test.cpp:145), 그 슬롯의 헤더가 채운 바이트(GENERAL)로 읽힘(bad=1, :162; 그 값은 free 하지 않고 건너뛰어 크래시를 피한다). 모델 반례(dev4 tla/base/memctx backend_latefree_self: 한 스레드로도)와 같은 꼴을 실제 코드로 재현.",
+ "fakes": "memctx_get_thread_state(thread_local), memctx_check_failed(횟수·마지막 사유), memctx_debug_log_bypass(무시), memctx_log_refusal(인자를 기록), memctx_os_map(시스템 mmap 을 1 MiB 정렬로 — 케이스가 거절을 켜면 NULL). 그 밖은 실코드. 스레드 캐시 0(놓는 블록이 곧바로 풀로).",
+ "note": "2026-12-15 재설계(세그먼트·버디·블록 밖 메타데이터)에 맞춰 다시 썼다 — 옛 판(슬롯·범위 소진 때만 병합·ROW 런 병합 금지)의 C1~C4 는 a75094291 이하에만 적용된다(requires 의 memctx_pool_get 으로 그 리비전은 건너뜀). 케이스는 순서에 의존한다(C2 가 C3 의 재료를 만든다, C4 는 거절 0건에서 시작).",
  "origin": {
   "jira": "CBRD-28848",
   "finding": "TLA+ 모델 D1 — ROW 런 병합이 '늦은 해제는 언제나 무동작' 계약을 깸",
@@ -33,7 +34,8 @@
    "3ca889a4b(수정 전) release·debug: C1 FAIL(옛 ROW 첫 슬롯이 새 ROW 런 안쪽, 헤더가 GENERAL 로 읽힘), C2 PASS",
    "54cf293bd(CBRD-28848-fix, PR#9229 리뷰 대응 묶음 1) release·debug: C1~C3 3/3 PASS",
    "09b45889b(수정 전)에는 C3 가 컴파일되지 않는다(memctx_ptr_slot 없음) — 수정 전 코드는 그 주소의 슬롯 시작을 블록 머리로 읽어 kind=1, owner=0x0101… 을 따라간다(정적 확인)",
-   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release·debug: C1~C4 4/4 PASS"
+   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release·debug: C1~C4 4/4 PASS",
+   "8933f977c(재설계 백엔드, 케이스 전면 교체): release 4/4 · debug 4/4 PASS"
   ]
  }
 }

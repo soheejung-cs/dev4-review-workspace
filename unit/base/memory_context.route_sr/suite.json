@@ -39,7 +39,8 @@
    "54cf293bd(CBRD-28848-fix, PR#9229 리뷰 대응 묶음 1) release: A1 1/1 PASS; debug: A1~A3 3/3 PASS",
    "09b45889b(수정 전) debug: A1 FAIL(realloc(NULL) 이 private 힙, test.cpp:128~130), A2 PASS(debug 빌드는 *_external 도 rc_track=true 라 리뷰가 말한 불균형은 재현되지 않는다), A3 FAIL(누수 보고 위치가 memory_alloc.c)",
    "09b45889b release: A1 FAIL",
-   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release·debug PASS (MEMCTX_CONFIG 에서 request_max_chunk 가 빠져 초기화식만 고침)"
+   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release·debug PASS (MEMCTX_CONFIG 에서 request_max_chunk 가 빠져 초기화식만 고침)",
+   "8933f977c(재설계 백엔드): release 1/1 · debug 3/3 PASS"
   ]
  }
 }

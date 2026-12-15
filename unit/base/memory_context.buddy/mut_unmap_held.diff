@@ -1,0 +1,17 @@
+diff --git a/src/base/memory_context.c b/src/base/memory_context.c
+index 70078f1e6..cdf0ebf7f 100644
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -1118,10 +1118,11 @@ memctx_segment_is_gone (const MEMCTX_SEGMENT * seg)
+ {
+   size_t u;
+ 
+-  if (seg->free_pages != seg->npages)
++  if (seg->free_pages == 0)
+     {
+       return false;
+     }
++  return true;
+   for (u = 0; u < seg->npages / MEMCTX_UNIT_PAGES; u++)
+     {
+       const MEMCTX_UNIT *unit = memctx_unit_of (seg->base + (u << MEMCTX_UNIT_SHIFT));

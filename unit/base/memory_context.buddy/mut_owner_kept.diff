@@ -1,0 +1,13 @@
+diff --git a/src/base/memory_context.c b/src/base/memory_context.c
+index 70078f1e6..c91bb7ca9 100644
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -1773,8 +1773,6 @@ memctx_block_put (MEMCTX_THREAD * ts, MEMCTX_BLOCK * blk)
+     {
+       ts->free_size = 0;
+     }
+-  MEMCTX_ATOMIC_STORE (&head->owner, (MEMCTX_THREAD *) NULL);
+-  head->ctx = NULL;
+   blk->owner = NULL;
+ #if !defined (NDEBUG)
+   /* a value read after its context let it go shows the pattern instead of the old bytes */

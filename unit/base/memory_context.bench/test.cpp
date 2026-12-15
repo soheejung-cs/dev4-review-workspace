@@ -29,6 +29,9 @@
  *   mixed           random 80% 16..256 B, 15% 1..64 KiB, 5% 1..4 MiB, a window of 256 live pointers
  *   row_reset       per row 17 allocs (8..64 B and one 200 B string): lea frees each, memctx resets a ROW context
  *   row_free_each   the same rows, memctx frees each into a GENERAL context
+ *   rt_*            (B4) the same patterns with the releases routed as db_private_free () routes them: one lookup of
+ *                   what the address is, then the inline free -- the hot path of the server; the others release
+ *                   through memctx_free (), the out of line entry
  *
  * Real code: memory_context.c (unit under test), lea_heap.c (+ malloc_2_8_3.c).  Faked: memctx_get_thread_state ()
  * (thread_local state), memctx_check_failed ().  MEMCTX_BENCH_SMAPS set: the touch variants print the transparent huge
@@ -76,7 +79,12 @@ thread_cache_size ()
 static void
 backend ()
 {
+#if defined (MEMCTX_PAGE_SHIFT)
+  /* the redesigned backend (segments mapped as needed): no range to reserve */
+  static const MEMCTX_CONFIG config = { true, thread_cache_size (), (size_t) 1 << 20 };
+#else
   static const MEMCTX_CONFIG config = { true, (size_t) 16 << 30, thread_cache_size (), (size_t) 1 << 20 };
+#endif
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   static bool printed = false;
   REQUIRE (once);
@@ -198,6 +206,30 @@ struct ctx_alloc : alloc_if
   }
 };
 
+/* a context whose releases take db_private_free ()'s own path: the address is asked what it is (one lookup), and the
+ * inline free settles it -- where ctx_alloc's memctx_free () is the out of line call other callers make */
+struct routed_alloc : ctx_alloc
+{
+  explicit routed_alloc (MEMCTX_KIND kind) : ctx_alloc (kind) {}
+  void release (void *p) override
+  {
+#if defined (MEMCTX_PAGE_SHIFT)
+    if (memctx_free_routed (&tl_state, p) != MEMCTX_FREE_FOREIGN)
+      {
+	return;
+      }
+#else
+    const int slot = memctx_ptr_slot (p);
+    if (slot != MEMCTX_SLOT_OUTSIDE)
+      {
+	(void) memctx_free_in_slot (&tl_state, p, slot);
+	return;
+      }
+#endif
+    hl_lea_free (heap, p);
+  }
+};
+
 typedef double (*pattern_fn) (alloc_if & a);	/* returns ns per op of one timed loop */
 
 static double
@@ -207,13 +239,35 @@ median (std::vector<double> v)
   return v[v.size () / 2];
 }
 
-/* lea and the context run in alternating rounds, so a change of the machine's load reaches both alike */
+/* lea and the context run in alternating rounds, so a change of the machine's load reaches both alike.
+ * MEMCTX_BENCH_ONLY=<pattern> runs that pattern alone, and MEMCTX_BENCH_ARM=lea|memctx one of its two arms -- for a
+ * count of instructions (perf stat -e instructions:u), which a loaded host does not move as it moves the times. */
+template <typename CTX>
 static void
-report (const char *name, pattern_fn f, MEMCTX_KIND kind = MEMCTX_GENERAL)
+report_with (const char *name, pattern_fn f, MEMCTX_KIND kind)
 {
   std::vector<double> lea_loops, ctx_loops;
+  const char *only = getenv ("MEMCTX_BENCH_ONLY"), *arm = getenv ("MEMCTX_BENCH_ARM");
+  if (only != nullptr && strcmp (only, name) != 0)
+    {
+      return;
+    }
   lea_alloc a;
-  ctx_alloc c (kind);
+  CTX c (kind);
+
+  if (arm != nullptr)
+    {
+      alloc_if & one = (strcmp (arm, "lea") == 0) ? (alloc_if &) a : (alloc_if &) c;
+      std::vector<double> loops;
+      (void) f (one);
+      for (int i = 0; i < REPS; i++)
+	{
+	  loops.push_back (f (one));
+	}
+      printf ("BENCH1 %-15s %s_ns=%10.1f\n", name, arm, median (loops));
+      fflush (stdout);
+      return;
+    }
 
   /* warm-up: first-touch faults and cache fills are not the steady state */
   (void) f (a);
@@ -226,6 +280,19 @@ report (const char *name, pattern_fn f, MEMCTX_KIND kind = MEMCTX_GENERAL)
   double lea_ns = median (lea_loops), ctx_ns = median (ctx_loops);
   printf ("BENCH %-15s lea_ns=%10.1f memctx_ns=%10.1f ratio=%5.2f\n", name, lea_ns, ctx_ns, ctx_ns / lea_ns);
   fflush (stdout);
+}
+
+static void
+report (const char *name, pattern_fn f, MEMCTX_KIND kind = MEMCTX_GENERAL)
+{
+  report_with<ctx_alloc> (name, f, kind);
+}
+
+/* the same pattern with db_private_free ()'s routing for the releases */
+static void
+report_routed (const char *name, pattern_fn f, MEMCTX_KIND kind = MEMCTX_GENERAL)
+{
+  report_with<routed_alloc> (name, f, kind);
 }
 
 /* ---- patterns ---- */
@@ -498,7 +565,7 @@ rows (alloc_if & a)
 	}
       ptrs[16] = a.alloc (200);
       memset (ptrs[16], 'x', 200);
-      if (dynamic_cast<ctx_alloc *> (&a) != nullptr && ((ctx_alloc &) a).row)
+      if (dynamic_cast<ctx_alloc *> (&a) != nullptr && (dynamic_cast<ctx_alloc &> (a)).row)
 	{
 	  a.end_row ();
 	}
@@ -543,5 +610,17 @@ TEST_CASE ("B3 mixed and rows", "[bench]")
   report ("mixed", p_mixed);
   report ("row_reset", rows, MEMCTX_ROW);
   report ("row_free_each", rows, MEMCTX_GENERAL);
+  CHECK (tl_state.live_contexts == 0);
+}
+
+TEST_CASE ("B4 the frees as db_private_free routes them", "[bench]")
+{
+  backend ();
+  report_routed ("rt_small_pair", p_small_pair);
+  report_routed ("rt_small_batch", p_small_batch);
+  report_routed ("rt_medium_pair", p_medium_pair);
+  report_routed ("rt_mixed", p_mixed);
+  report_routed ("rt_row_reset", rows, MEMCTX_ROW);
+  report_routed ("rt_row_free_each", rows, MEMCTX_GENERAL);
   CHECK (tl_state.live_contexts == 0);
 }

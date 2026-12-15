@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 1단계 메모리 컨텍스트 API 계약 — 트리 reset/delete·콜백 순서(자식 먼저, 최신 먼저), GENERAL(16B~8KiB 클래스·8B 헤더·자유 목록 LIFO)/ROW(bump, 첫 블록 rewind) 할당, 크기 등급 경계, 큰 청크 전용 블록·해제 즉시 반환, 블록 머리로 주인·종류 찾기, 스레드 블록 캐시 상한·초과분 MADV_DONTNEED(헤더 0), 주소 범위 판정, 블록 단위 집계(컨텍스트·스레드·서버), ROW 늦은 해제 무동작·런 종류 불변, realloc, 범위 자유 런 분할·같은 종류 병합, thread_final, 두 스레드 독립, debug 검사(이중 해제·청크 아님·다른 스레드·현재 컨텍스트 삭제·0x7f 덮기·bypass 초과 거절 계수) + 후속(12-11): 보류 목록 재사용·64MiB 넘으면 32MiB 까지 오래된 것부터 반환·trim 전부 반환 + 후속 2(12-11): 1MiB(bypass) 이하 런은 정확한 길이(1MiB 요청 = 17슬롯)·집계는 실제 런 바이트, 초과는 거절(NULL)·debug 계수, 임계를 올렸을 때 17슬롯 초과 런은 해제 즉시 반환, usable_size + T20(리뷰 r4924474597: ROW 올림 넘침 거절, 인라인 경로 포함) + T21(리뷰 r4924474585: 슬롯 상태 표 — 런 머리/런 안쪽/반환된 슬롯/한 번도 안 나간 슬롯/범위 밖, 늦은 해제는 ROW 무동작·GENERAL 거절+집계) + 리뷰 대응 12-15(7c7e5dae9): T3 크기 등급을 페이로드 기준으로(2^k+8: 24B~8,200B·16,392B, 64B→80B·8KiB·16KiB 가 제 등급), T3b 16KiB 3개가 한 블록·블록 교체 때 남은 공간을 free list 로(32B 미만만 버림), T3c ROW 는 16배수 요청에 16B 를 더 잡지 않음(G3-02)·0바이트 고유 주소, T22 pending 양방향 리스트(머리 재사용·꼬리 반환 O(1)), T23 유휴 상위 구간 반환(가장 높은 보유 슬롯 + 16MiB 위는 PROT_NONE 재매핑·다시 쓰면 복구·늦은 해제 무결함·무작위 4,000회)",
+ "name": "CBRD-28848 1단계 메모리 컨텍스트 API 계약 (PR#9229 재설계 백엔드 판, 2026-12-15) — 트리 reset/delete·콜백 순서, GENERAL(크기 등급·8B 헤더·자유 목록 LIFO)/ROW(bump, 첫 블록 rewind) 할당, T3 페이로드 기준 크기 등급, T3b 8·16 KiB 가 블록을 나눠 씀·블록 교체 때 남은 공간 free list·블록 8 KiB→32→64…(요청이 크면 그 차수), T4 큰 청크 전용 블록(2의 거듭제곱)·해제 즉시 반환, T5 머리 기술자·페이지 바이트로 주인·종류 찾기, T6 스레드 캐시 상한·초과분은 큰 것부터 풀로(시스템 호출 없음), T7 주소 판정, T8 블록 단위 집계, T9 ROW 늦은 해제 무동작·종류 불변, T10 realloc, T14 thread_final, T15 두 스레드, T16 1 MiB 는 전용 세그먼트(페이지 단위)·같은 크기 재사용·trim 때 munmap(ROW 는 페이지만), T17 bypass 초과 거절·debug 계수, T19 usable_size, T20 ROW 올림 넘침 거절, T21 페이지 상태로 주소 판정(머리/안쪽/풀로 간 블록/세그먼트 밖)·큰 청크 안쪽 주소는 live 아님, T23 스파이크 뒤 OS 반환(풀 허용량 16 MiB·빈 GENERAL 세그먼트 munmap)·늦은 free 무결함·다시 받으면 0·무작위 4,000회, D1 debug 검사",
  "file": "src/base/memory_context.c",
  "mode": "server",
  "seams": [
@@ -15,7 +15,7 @@
   "memctx_create",
   "memctx_reset_slow",
   "memctx_thread_trim",
-  "memctx_range_trim",
+  "memctx_pool_get",
   "memctx_general_carve_rest"
  ],
  "watch": [
@@ -27,8 +27,8 @@
   "src/query/expr_compile.c",
   "src/query/query_executor.c"
  ],
- "fakes": "memctx_get_thread_state(스레드 엔트리 대신 thread_local MEMCTX_THREAD — 엔진은 SERVER 에서 thread_p->memctx, SA 에서 전역 하나), memctx_check_failed(assert 대신 횟수·마지막 사유 기록). 그 밖은 실코드: memory_context.c(대상 TU) — mmap/mprotect/madvise 도 실제로 부른다(범위 256MiB, 스레드 캐시 256KiB = 4슬롯, bypass 1MiB(기본값)을 프로세스에서 한 번 예약). mmon 은 prelude 의 mmon_disabled=true 로 꺼짐.",
- "note": "debug 검사 케이스 D1 은 NDEBUG 가 없을 때만 등록된다 — 기본 실행(release 빌드 트리 플래그)은 T1~T19, `--build-tree ~/dev/build/build_x86_64_debug` 로 돌리면 D1 까지 20건. memctx_debug_log_bypass 는 debug 빌드에만 있는 함수라 release 실행에서는 seam 경고가 나온다(무해). 범위는 프로세스에 한 번만 예약되므로(memctx_initialize_backend 는 첫 호출이 정한다) 꺼진 상태(memctx_enable=no·예약 실패)는 이 suite 로 재지 않는다. T13 은 범위 앞쪽의 새 슬롯이 이웃이어야 하는데, 앞 케이스들이 남긴 자유 런 때문에 아니면 WARN 하고 건너뛴다(현재 순서에서는 이웃이 나온다). 변이 감도: mut_no_dontneed.diff(반환 런의 MADV_DONTNEED 삭제) → T6·T9 FAIL, mut_cache_ignores_kind.diff(캐시를 종류 구분 없이 꺼냄) → T6·T9 FAIL, mut_reset_keeps_children.diff(reset 이 자식을 지우지 않음) → T1 FAIL 3건 뒤 깨진 트리의 delete 가 멈춰 suite 실행이 시간 초과(300s) — 감지는 되지만 깔끔한 FAIL 이 아니다. 후속 커밋(bc1d057b7·2c8542d3b)부터 범위 해제는 보류 목록을 거친다 — T6 은 trim 뒤에야 헤더가 0 이 된다. 후속 2(caf16bbc0)에서 큰 런 캐시가 빠져 T16~T19 를 다시 썼다: T16 정확한 런 길이·집계, T17 임계 초과 거절과 17슬롯 초과 런 즉시 반환(memctx_Bypass_size 를 잠시 4MiB 로), T18 17슬롯 런 80개로 넘침(오래된 31개 반환), T19 임계값 자체 수용·usable_size. 그 이전 판(2c8542d3b 이하)에는 MEMCTX_CONFIG 필드 수가 달라 컴파일되지 않는다. 범위 예약 설정은 MEMCTX_CONFIG 하나로 받는다(8d505161a·59f29ae3b 의 5인자 판과 컴파일 호환 아님 — requires 의 memctx_thread_trim 으로 그 리비전은 적용 안 됨). D1 수정(c6dd9eab9)부터 T13 은 GENERAL 이웃만 병합하고 ROW 는 병합하지 않음(memctx_coalesce(ROW) false)을 본다 — 그 이전 판에서는 T13 FAIL. 2026-12-15: mut_cache_ignores_kind·mut_no_dontneed·mut_reset_keeps_children.diff 는 09b45889b 에서 이미 적용되지 않는다(문맥이 낡음 — 갱신 필요, 이번 변경과 무관). (12-15) mut_cache_ignores_kind·mut_no_dontneed·mut_reset_keeps_children 는 54cf293bd 에서 이미 적용되지 않는다(묶음 1 이전 코드 기준) — 다시 만들지 않았다.",
+ "fakes": "memctx_get_thread_state(스레드 엔트리 대신 thread_local MEMCTX_THREAD), memctx_check_failed(assert 대신 횟수·마지막 사유 기록), memctx_debug_log_bypass(무시). 그 밖은 실코드: memory_context.c — mmap/munmap/madvise 도 실제로 부른다(스레드 캐시 256KiB, bypass 1MiB).",
+ "note": "2026-12-15 재설계(세그먼트·버디·블록 밖 메타데이터, 엔진 8933f977c)에 맞춰 다시 썼다: 슬롯·범위·pending 을 직접 보던 케이스(T13 자유 런 분할·병합, T18 pending 넘침, T22 pending 양방향 리스트)는 없앴고 같은 계약은 memory_context.buddy(B1·B2·B8)로 옮겼다. T23 은 '유휴 상위 구간 PROT_NONE 재매핑' 대신 '풀 허용량 초과분 MADV_DONTNEED + 빈 세그먼트 munmap' 을 본다. a75094291 이하에는 적용되지 않는다(requires 의 memctx_pool_get). debug 검사 케이스 D1 은 NDEBUG 가 없을 때만 등록된다(release 22건, debug 23건). 케이스는 순서에 의존한다(T16 이 남긴 ROW 전용 세그먼트는 내려가지 않는다 — T23 끝의 검사가 그것을 감안). 테스트가 memctx_pool_trim 을 직접 부르면 서버 카운터(memctx_server_mem_cached)는 따라가지 않는다 — 집계는 memctx_thread_trim_slow 몫. 옛 변이 diff(mut_cache_ignores_kind·mut_no_dontneed·mut_reset_keeps_children·mut_return_keeps_head·mut_trim_ignores_held)는 옛 백엔드 코드 기준이라 적용되지 않는다 — 새 백엔드 변이는 memory_context.buddy 에 있다.",
  "origin": {
   "jira": "CBRD-28848",
   "finding": "구현 계약 suite(1단계 구현과 함께, 사용자 승인 plan 의 tests[0] 단위 항목) — 결함 없음",
@@ -45,12 +45,11 @@
    "8d505161a + mut_no_dontneed.diff: T6·T9 FAIL / + mut_cache_ignores_kind.diff: T6·T9 FAIL / + mut_reset_keeps_children.diff: T1 FAIL 3건 후 시간 초과 (변이 diff 는 8d505161a 기준이라 현재 판에는 적용되지 않을 수 있다)",
    "54cf293bd(CBRD-28848-fix, PR#9229 리뷰 대응 묶음 1) release 21/21 PASS, debug 22/22 PASS (T20·T21 포함)",
    "54cf293bd + mut_return_keeps_head.diff(release): T21 FAIL(test.cpp:872~874)",
-   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release 25/25·debug 26/26 PASS. 반환된 런의 헤더를 읽던 검사(kind == NONE)는 슬롯 상태(went_back)로 바꿨다 — 범위가 쥔 자유 런은 접근 권한이 없을 수 있다(T23). 변이: mut_rest_not_carved → T3b FAIL, mut_trim_ignores_held(보유 슬롯을 자유로 봄) → SIGSEGV(rc=-11, T18 에서)"
+   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release 25/25·debug 26/26 PASS. 반환된 런의 헤더를 읽던 검사(kind == NONE)는 슬롯 상태(went_back)로 바꿨다 — 범위가 쥔 자유 런은 접근 권한이 없을 수 있다(T23). 변이: mut_rest_not_carved → T3b FAIL, mut_trim_ignores_held(보유 슬롯을 자유로 봄) → SIGSEGV(rc=-11, T18 에서)",
+   "8933f977c(CBRD-28848-be, PR#9229 재설계 백엔드): release 22/22 · debug 23/23 PASS"
   ]
  },
  "mutations": {
-  "mut_return_keeps_head.diff": "런을 시스템에 돌려줄 때 슬롯의 HEAD 를 지우지 않기 — T21 FAIL 기대",
-  "mut_rest_not_carved.diff": "블록 교체 때 남은 공간을 free list 로 돌리지 않기 — T3b FAIL 기대",
-  "mut_trim_ignores_held.diff": "trim 이 스레드가 쥔 슬롯도 자유로 봄 — 쥔 런의 접근 권한이 사라져 SIGSEGV(rc=-11) 기대"
+  "mut_rest_not_carved.diff": "블록 교체 때 남은 공간을 free list 로 돌리지 않기 — T3b FAIL 기대(a75094291 기준 diff — 새 백엔드에서 문맥이 맞는지 다시 확인 필요)"
  }
 }

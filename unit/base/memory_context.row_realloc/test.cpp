@@ -8,26 +8,27 @@
  * qstr_replace ()'s match array by 256 bytes per 32 matches (string_opfunc.c REPL_POS_ARRAY_EXTENT) with
  * db_private_realloc () inside the row window.  Above 16 KiB a row value takes a run of its own; every realloc took a
  * new run and copied, and the old runs stayed until the next row's reset -- O(n^2) memory (SA peak RSS 1,425 MB
- * against 205 MB), and with memctx_reserve_size 64M the realloc failed with "out of virtual memory".
+ * against 205 MB), and with a 64 MiB address range the realloc failed with "out of virtual memory".
  *
  *   Q1  [contract] the repro's array: 256 bytes, then +256 per step up to 800,000 bytes (100,000 matches), in a row
  *       window, for 3 rows: never NULL, every position written stays, the row context holds at most twice the final
- *       size (plus its first block), and the cached and pending runs stay bounded; a REPLACE-sized result after it
+ *       size (plus its first blocks), and the thread keeps no more than its cap; a REPLACE-sized result after it
  *   Q2  [contract] the same past memctx_bypass_size (1,600,000 bytes, 400,000 characters): the value moves to the
- *       private heap once, its last run goes back, the rest grows on the heap
- *   Q3  [contract] a value alone in its run (more than a block holds): a realloc that still fits keeps the pointer
+ *       private heap once, its last block goes back, the rest grows on the heap
+ *   Q3  [contract] a value alone in its block (above 16 KiB): a realloc that still fits keeps the pointer
  *       (growing or shrinking); one that does not moves it
- *       and gives the old run back at once (the context's bytes drop), while a stray late free of the old pointer
- *       still does nothing (the run's header reads ROW or zero)
- *   Q4  [contract] the range used up: a realloc the context cannot serve (row value in the window, GENERAL chunk
- *       outside it) moves the value to the private heap with its bytes, no error, the context's copy let go
+ *       and gives the old block back at once (the context's bytes drop), while a stray late free of the old pointer
+ *       still does nothing (its page says ROW whatever became of the block)
+ *   Q4  [contract] the system gives no more segments: a realloc the context cannot serve (row value in the window,
+ *       GENERAL chunk outside it) moves the value to the private heap with its bytes, no error, the context's copy
+ *       let go
  *
  * Real code: memory_context.c (unit under test), memory_alloc.c (SA db_private_*).  Faked: the lea heap
  * (hl_lea_alloc/realloc/free over malloc, counting live blocks), db_is_utility_thread () (false), db_on_server (1),
- * er_set () (records the error), memctx_check_failed () (counts), memctx_debug_log_bypass () (no log).
- * Range memctx_reserve_size's minimum 64 MiB (MEMCTX_TEST_RESERVE_MIB overrides, for a measurement of the old code),
- * thread cache 1 MiB, bypass 1 MiB (the defaults).  Q1 prints `ROWGROW ...` with the context's bytes and the range's
- * resident memory.
+ * er_set () (records the error), memctx_check_failed () (counts), memctx_debug_log_bypass () (no log),
+ * memctx_log_refusal () (no log), memctx_os_map () (the system's mmap, aligned to 1 MiB as the real one, or NULL
+ * while a case has the system refuse).  Thread cache 1 MiB, bypass 1 MiB (the defaults).  Q1 prints `ROWGROW ...`
+ * with the context's bytes and what the pool has handed out.
  */
 #include "catch.hpp"
 
@@ -38,6 +39,7 @@
 #include "error_code.h"
 
 #include <cstdio>
+#include <sys/mman.h>
 #include <cstdlib>
 #include <cstring>
 #include <set>
@@ -119,48 +121,62 @@ hl_lea_free (UINTPTR, void *ptr)
     }
 }
 
-static size_t
-reserve ()
+/* the system's answer to a request for a segment: NULL while a case has it refuse */
+static bool g_refuse_segments = false;
+
+char *
+memctx_os_map (size_t bytes)
 {
-  const char *mib = getenv ("MEMCTX_TEST_RESERVE_MIB");
-  return (mib != nullptr) ? ((size_t) atol (mib) << 20) : ((size_t) 64 << 20);
+  const size_t unit = (size_t) 1 << 20;
+  if (g_refuse_segments)
+    {
+      return nullptr;
+    }
+  char *raw = (char *) mmap (nullptr, bytes + unit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+			     -1, 0);
+  if (raw == (char *) MAP_FAILED)
+    {
+      return nullptr;
+    }
+  char *base = (char *) (((uintptr_t) raw + unit - 1) & ~(uintptr_t) (unit - 1));
+  if (base > raw)
+    {
+      munmap (raw, (size_t) (base - raw));
+    }
+  if (base + bytes < raw + bytes + unit)
+    {
+      munmap (base + bytes, (size_t) ((raw + bytes + unit) - (base + bytes)));
+    }
+  return base;
 }
 
 static void
 setup ()
 {
-  static const MEMCTX_CONFIG config = { true, reserve (), (size_t) 1 << 20, (size_t) 1 << 20 };
+  static const MEMCTX_CONFIG config = { true, (size_t) 1 << 20, (size_t) 1 << 20 };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
   private_heap_id = 1;
   REQUIRE (memctx_Sa_thread.current == nullptr);
 }
 
-/* the range mapping's resident kB */
+/* what the pool has handed out (to contexts and to the thread's cache), in kB */
 static long
 range_rss_kb ()
 {
-  FILE *f = fopen ("/proc/self/smaps", "r");
-  char line[512];
-  bool in = false;
-  long rss = -1;
-  while (f != nullptr && fgets (line, sizeof (line), f) != nullptr)
-    {
-      unsigned long a, b;
-      if (sscanf (line, "%lx-%lx ", &a, &b) == 2 && strchr (line, '-') < strchr (line, ' '))
-	{
-	  in = ((uintptr_t) memctx_Range_start >= a && (uintptr_t) memctx_Range_start < b);
-	}
-      else if (in && strncmp (line, "Rss:", 4) == 0)
-	{
-	  rss = strtol (line + 4, nullptr, 10);
-	}
-    }
-  if (f != nullptr)
-    {
-      fclose (f);
-    }
-  return rss;
+  MEMCTX_POOL_STATS st;
+  memctx_pool_stats (&st);
+  return (long) ((st.mapped_bytes - st.free_bytes) >> 10);
+}
+
+/* the header of the block a live pointer of this thread lies in */
+static MEMCTX_BLOCK *
+block_of (const void *p)
+{
+  MEMCTX_UNIT *unit = memctx_unit_of (p);
+  const int page = memctx_unit_page (unit, p);
+  MEMCTX_HEAD *head = memctx_unit_head (unit, p, page);
+  return (MEMCTX_BLOCK *) (unit->base + ((uintptr_t) (head - unit->head) << (MEMCTX_PAGE_SHIFT + 1)));
 }
 
 /* qstr_replace ()'s match array: 2 ints per match, 32 matches more per realloc */
@@ -230,12 +246,12 @@ TEST_CASE ("Q1 a row value grown by small steps keeps one copy", "[contract]")
 	  CHECK (result != nullptr);
 	  db_private_free (NULL, arr);
 	}
-      printf ("ROWGROW row=%d final=%zu peak_ctx=%zu ctx_now=%zu cached=%zu pending=%zu range_rss_kb=%ld errid=%d\n",
-	      r, final_bytes, peak, memctx_mem_allocated (row, false), memctx_Sa_thread.cached_bytes,
-	      memctx_Sa_thread.pending_bytes, range_rss_kb (), g_errid);
+      printf ("ROWGROW row=%d final=%zu peak_ctx=%zu ctx_now=%zu cached=%zu pool_out_kb=%ld errid=%d\n",
+	      r, final_bytes, peak, memctx_mem_allocated (row, false), memctx_Sa_thread.cached_bytes, range_rss_kb (),
+	      g_errid);
       fflush (stdout);
-      CHECK (peak <= 2 * final_bytes + MEMCTX_SLOT_SIZE);
-      CHECK (memctx_Sa_thread.pending_bytes <= (size_t) 16 << 20);
+      CHECK (peak <= 2 * final_bytes + (size_t) 64 * 1024);
+      CHECK (memctx_Sa_thread.cached_bytes <= (size_t) 1 << 20);
       (void) memctx_thread_switch (&memctx_Sa_thread, saved);
     }
   CHECK (g_errid == 0);
@@ -260,16 +276,16 @@ TEST_CASE ("Q2 past the threshold the value moves to the private heap once", "[c
       (void) memctx_thread_switch (&memctx_Sa_thread, saved);
       FAIL ("the growth failed");
     }
-  printf ("ROWGROW2 final=%d peak_ctx=%zu ctx_now=%zu cached=%zu pending=%zu range_rss_kb=%ld errid=%d\n",
+  printf ("ROWGROW2 final=%d peak_ctx=%zu ctx_now=%zu cached=%zu pool_out_kb=%ld errid=%d\n",
 	  2 * (int) sizeof (int) * matches, peak, memctx_mem_allocated (row, false), memctx_Sa_thread.cached_bytes,
-	  memctx_Sa_thread.pending_bytes, range_rss_kb (), g_errid);
+	  range_rss_kb (), g_errid);
   fflush (stdout);
   CHECK_FALSE (memctx_owns_ptr (arr));
   CHECK (g_live.size () == live0 + 1);
   CHECK (positions_intact (arr, matches));
   CHECK (peak <= (size_t) 2 << 20);
-  /* the run it left went back: only the row's first block stays */
-  CHECK (memctx_mem_allocated (row, false) <= MEMCTX_SLOT_SIZE);
+  /* the block it left went back: only the row's first blocks (8, 16 and 32 KiB) stay */
+  CHECK (memctx_mem_allocated (row, false) <= (size_t) 64 * 1024);
   db_private_free (NULL, arr);
   CHECK (g_live.size () == live0);
   (void) memctx_thread_switch (&memctx_Sa_thread, saved);
@@ -277,7 +293,7 @@ TEST_CASE ("Q2 past the threshold the value moves to the private heap once", "[c
   memctx_thread_trim (&memctx_Sa_thread);
 }
 
-TEST_CASE ("Q3 a value alone in its run: grows in place, or moves and gives the run back", "[contract]")
+TEST_CASE ("Q3 a value alone in its block: grows in place, or moves and gives the block back", "[contract]")
 {
   setup ();
   MEMCTX *row = memctx_create (nullptr, "scan_row", MEMCTX_ROW, nullptr);
@@ -285,35 +301,30 @@ TEST_CASE ("Q3 a value alone in its run: grows in place, or moves and gives the 
   MEMCTX *saved = memctx_thread_switch (&memctx_Sa_thread, row);
   (void) db_private_alloc (NULL, 100);	/* the first block, kept by the resets */
   const size_t base = memctx_mem_allocated (row, false);
-  /* more than a block holds: a run of its own, two slots (131,008 bytes after its header) */
+  /* above what a row bumps: a block of its own, 128 KiB (131,008 bytes after its header) */
   char *v = (char *) db_private_alloc (NULL, 70000);
-  bool alone = (v != nullptr && memctx_block_of (v)->large == 1);
+  bool alone = (v != nullptr && block_of (v)->large == 1);
   CHECK (alone);
   if (alone)
     {
       memset (v, 'x', 70000);
-      CHECK (memctx_mem_allocated (row, false) == base + 2 * MEMCTX_SLOT_SIZE);
-      char *w = (char *) db_private_realloc (NULL, v, 120000);	/* still fits the run */
+      CHECK (memctx_mem_allocated (row, false) == base + MEMCTX_ORDER_BYTES (5));
+      char *w = (char *) db_private_realloc (NULL, v, 120000);	/* still fits the block */
       CHECK (w == v);
       memset (w + 70000, 'y', 50000);
       char *s = (char *) db_private_realloc (NULL, w, 100000);	/* shrinking: in place */
       CHECK (s == v);
-      MEMCTX_BLOCK *old = memctx_block_of (v);
-      char *m = (char *) db_private_realloc (NULL, s, 140000);	/* three slots: a new run */
+      char *m = (char *) db_private_realloc (NULL, s, 140000);	/* 256 KiB: a new block */
       CHECK (m != nullptr);
       if (m != nullptr)
 	{
 	  CHECK (m != v);
 	  CHECK ((m[0] == 'x' && m[69999] == 'x' && m[70000] == 'y' && m[99999] == 'y'));
-	  /* the old run went back at once: the context holds its first block and the new run only */
-	  CHECK (memctx_mem_allocated (row, false) == base + 3 * MEMCTX_SLOT_SIZE);
-	  	  	  /* told by its slot first: a run the range holds may have lost its access (memctx_range_trim ()) and is not
-	   * read; one in the thread's cache still starts a run, and no context holds it */
-	  CHECK ((memctx_ptr_slot (old) & MEMCTX_SLOT_KIND_MASK) == MEMCTX_ROW);
-	  if (memctx_ptr_slot (old) & MEMCTX_SLOT_HEAD)
-	    {
-	      CHECK (old->owner == nullptr);
-	    }
+	  /* the old block went back at once: the context holds its first block and the new one only */
+	  CHECK (memctx_mem_allocated (row, false) == base + MEMCTX_ORDER_BYTES (6));
+	  /* told by its page: still a ROW segment's, and no context of the thread holds it */
+	  CHECK (memctx_is_row_ptr (v));
+	  CHECK_FALSE (memctx_ptr_is_live (&memctx_Sa_thread, v));
 	  const int before = g_check_failed;
 	  db_private_free (NULL, v);	/* a stray late free of the moved pointer */
 	  CHECK (g_check_failed == before);
@@ -326,29 +337,30 @@ TEST_CASE ("Q3 a value alone in its run: grows in place, or moves and gives the 
   CHECK (memctx_Sa_thread.mem_allocated == 0);
 }
 
-TEST_CASE ("Q4 a realloc the used-up range cannot serve moves to the private heap", "[contract]")
+TEST_CASE ("Q4 a realloc the context cannot serve (no segment left) moves to the private heap", "[contract]")
 {
   setup ();
   g_errid = 0;
-  /* the earlier cases' runs the thread keeps go back to the range, where the loops below use them up */
+  /* the earlier cases' blocks the thread keeps go back to the pool, where the loops below use them up */
   memctx_thread_final (&memctx_Sa_thread);
   MEMCTX *row = memctx_create (nullptr, "scan_row", MEMCTX_ROW, nullptr);
   MEMCTX *gen = memctx_create (nullptr, "gen", MEMCTX_GENERAL, nullptr);
   REQUIRE ((row && gen));
   MEMCTX *saved = memctx_thread_switch (&memctx_Sa_thread, row);
   (void) db_private_alloc (NULL, 100);
-  char *v = (char *) db_private_alloc (NULL, 70000);	/* a run of its own, two slots */
+  char *v = (char *) db_private_alloc (NULL, 70000);	/* a block of its own, 128 KiB */
   (void) memctx_thread_switch (&memctx_Sa_thread, saved);
   REQUIRE (v != nullptr);
   REQUIRE (memctx_owns_ptr (v));
-  REQUIRE (memctx_block_of (v)->large == 1);
+  REQUIRE (block_of (v)->large == 1);
   memset (v, 'r', 70000);
   char *g = (char *) memctx_alloc (gen, 30000);	/* a GENERAL large chunk */
   REQUIRE (g != nullptr);
   memset (g, 'g', 30000);
 
-  /* use the range up: no fresh slot, no GENERAL run of two slots, no ROW run of two or more (the earlier cases left
-   * some in the range and the thread's cache: taking two-slot runs until none is left splits every longer one) */
+  /* the system gives no more segments, and the pool is used up: no GENERAL block of 32 KiB or more, no ROW block of
+   * 128 KiB or more (taking them until none is left splits every larger one) */
+  g_refuse_segments = true;
   std::vector<void *> fill;
   for (;;)
     {
@@ -367,7 +379,6 @@ TEST_CASE ("Q4 a realloc the used-up range cannot serve moves to the private hea
 	  break;
 	}
     }
-  REQUIRE (fill.size () > 100);
   const size_t live0 = g_live.size ();
 
   saved = memctx_thread_switch (&memctx_Sa_thread, row);
@@ -377,7 +388,7 @@ TEST_CASE ("Q4 a realloc the used-up range cannot serve moves to the private hea
   REQUIRE (v2 != nullptr);	/* the old code: NULL, "out of virtual memory" */
   CHECK_FALSE (memctx_owns_ptr (v2));
   CHECK ((v2[0] == 'r' && v2[69999] == 'r'));
-  CHECK (memctx_mem_allocated (row, false) == row_before - 2 * MEMCTX_SLOT_SIZE);	/* its run went back */
+  CHECK (memctx_mem_allocated (row, false) == row_before - MEMCTX_ORDER_BYTES (5));	/* its block went back */
 
   char *g2 = (char *) db_private_realloc (NULL, g, 100000);
   REQUIRE (g2 != nullptr);
@@ -387,6 +398,7 @@ TEST_CASE ("Q4 a realloc the used-up range cannot serve moves to the private hea
   CHECK (g_errid == 0);
   CHECK (g_check_failed == 0);
 
+  g_refuse_segments = false;
   db_private_free (NULL, v2);
   db_private_free (NULL, g2);
   CHECK (g_live.size () == live0);

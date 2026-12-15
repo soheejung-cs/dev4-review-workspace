@@ -17,7 +17,7 @@
  * Real code: memory_context.c (unit under test), memory_alloc.c, lea_heap.c, thread_entry.cpp (the entry's
  * constructor: its private heap and its trackers), resource_tracker.cpp.  Faked: cubthread::get_entry () (the one
  * entry of the test), memctx_check_failed () (counts), memctx_debug_log_bypass () (no log), _er_log_debug () (keeps
- * the text: the tracker's leak report), fi_thread_init () (debug: no fault injection), prm_Def (use_system_malloc=no).  Range 64 MiB, thread cache 256 KiB, bypass
+ * the text: the tracker's leak report), fi_thread_init () (debug: no fault injection), prm_Def (use_system_malloc=no).  Thread cache 256 KiB, bypass
  * 1 MiB, request context on.
  */
 #include "catch.hpp"
@@ -96,7 +96,7 @@ static const size_t BYPASS = (size_t) 1024 * 1024;
 static cubthread::entry *
 setup ()
 {
-  static const MEMCTX_CONFIG config = { true, (size_t) 64 << 20, (size_t) 256 << 10, BYPASS, true };
+  static const MEMCTX_CONFIG config = { true, (size_t) 256 << 10, BYPASS, true };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
   if (g_entry == nullptr)
@@ -129,7 +129,7 @@ TEST_CASE ("A1 realloc of NULL inside a bracket takes the request context", "[co
   REQUIRE (p != nullptr);
   CHECK (memctx_owns_ptr (p));
   CHECK (memctx_ptr_is_live (&thrd->memctx, p));
-  CHECK (memctx_block_of (p)->owner == req);
+  CHECK (memctx_ptr_context (&thrd->memctx, p) == req);
   CHECK_FALSE (thrd->memctx.lea_dirty);
   memset (p, 0x5a, 100);
 
