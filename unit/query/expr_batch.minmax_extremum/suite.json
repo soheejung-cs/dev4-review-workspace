@@ -1,0 +1,41 @@
+{
+ "name": "PR#9185 (CBRD-28355) 배치 MIN/MAX 의 NUMERIC·문자열 극값 — eb_num_raise(10^d 곱, int128 넘침이면 false·원값 유지)·eb_num_order(scale 다른 두 계수의 순서 = numeric_db_value_compare, 올린 쪽이 넘치면 그 크기가 더 큼)·eb_extremum_num(청크 극값 행: NULL 건너뜀, 전부 NULL 이면 -1, 개수 = NULL 아닌 수, 엄격 비교로 같은 값은 첫 행 유지 — EB_NUM/EB_N64, 원소별/공통 scale)·eb_extremum_str(collation fastcmp, ti = ignore_trailing_space || CHAR = mr_cmpval_string/mr_cmpval_char) 계약",
+ "file": "src/query/expr_batch.c",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [
+  "src/query/numeric_opfunc.c",
+  "src/base/language_support.c",
+  "src/base/intl_support.c",
+  "src/base/chartype.c",
+  "src/base/system_parameter.c",
+  "src/compat/db_macro.c"
+ ],
+ "requires": [
+  "eb_num_signed",
+  "eb_str_eq_kind",
+  "numeric_db_value_compare",
+  "numeric_agg_expr_to_dbv"
+ ],
+ "watch": [
+  "src/query/expr_batch.h",
+  "src/query/numeric_opfunc.c",
+  "src/query/numeric_opfunc.h",
+  "src/base/language_support.c",
+  "src/base/language_support.h",
+  "src/object/object_primitive.c",
+  "src/query/query_executor.c"
+ ],
+ "fakes": "엔진 경로에는 가짜 없음 — 네 함수는 TU 안 static 이라 appendix 로 부르고, EB_VEC·EB_COL·EXPR_BATCH 는 hooks.cpp 가 실제 구조체로 채운다(EB_VK_SLOT, sel/n_sel 만). 오라클: NUMERIC 은 실제 numeric_db_value_compare (numeric_opfunc.c:3676, extra) 에 numeric_agg_expr_to_dbv 로 만든 DB_VALUE(eb_pack_dbv 와 같은 포장) + 테스트 안 독립 십진 비교(계수 자릿수 문자열을 소수점에 맞춰 비교); 문자열은 실제 내장 collation(lang_init_builtin, language_support.c extra)의 fastcmp 를 행 경로 규칙(mr_cmpval_string: ti = 파라미터, mr_cmpval_char: 두 CHAR 면 ti — object_primitive.c:11407·12535)대로 도는 순차 루프. 부팅된 서버의 몫만 가짜: boot_Server_status=DOWN(prm_Def 기본값), envvar_get=NULL, cubthread::system_core_count, cubregex::get_engine_name, init_builtin_calendar_names(빈 함수 — 날짜 이름 미사용). ignore_trailing_space 는 eb_extremum_str 가 함수 static 에 첫 호출 값으로 캐시하므로 기본값 false 만 검사된다.",
+ "note": "head d8417bc62: [contract] 14/14 PASS. base e0cedd824: 14 FAIL 전부 present=false(네 함수 없음 — 신설, base 비교 없음; unitseam_absent 템플릿). 변이 3종으로 감도 확인: 비엄격 비교(o<=0/o>=0) → C4·C5·C7·C9·C10 FAIL, 넘침 분기를 계수 비교로 → C2·C3·C6·C10 FAIL, ti 에서 CHAR 제외 → C11·C13 FAIL.",
+ "origin": {
+  "pr": 9185,
+  "jira": "CBRD-28355",
+  "finding": "계약(절차 3-1(c)) — 재현할 지적 없음",
+  "comment": "https://github.com/CUBRID/cubrid/pull/9185",
+  "reviewed_head": "d8417bc62",
+  "date": "2026-12-15"
+ }
+}

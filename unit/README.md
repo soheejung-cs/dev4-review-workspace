@@ -73,6 +73,7 @@ python3.11 -m tools.harness.unitseam run --rev <rev> --file … --mode … --tes
 | `query/e_expr_batch.num_leaf_constant` | eb_num_leaf_constant 의 NUMERIC 상수 정렬 | PR#8196 E-01 — [defect] 계수 ≥ 2^127 부호 반전(수정 변이로 FAIL) |
 | `query/e_expr_batch.num_step_scale` | NUMERIC 스텝 원소 scale 보관(EB_VEC.scales) | PR#8196 E-02 — [defect] 음수 scale 을 unsigned char 로 읽음(short 변이로 FAIL) |
 | `query/expr_batch.cell_kernels` | lockstep 등식 커널·NUMERIC 제자리 디코드·긴 문자열 읽기 | PR#8196 그룹 A — 계약 3 + [defect] A-11(scratch 없는 열의 긴 비압축 값 거절) |
+| `query/expr_batch.minmax_extremum` | 배치 MIN/MAX 극값: `eb_num_raise`(10^d, int128 넘침 거절)·`eb_num_order`(scale 다른 NUMERIC 순서 = `numeric_db_value_compare`, 넘침 분기 포함 — 실제 TU + 독립 십진 오라클, 무작위 30만 쌍)·`eb_extremum_num`(NULL 건너뜀·전부 NULL -1·개수·같은 값 첫 행 유지, EB_NUM/EB_N64·원소별/공통 scale, 무작위 2만 청크)·`eb_extremum_str`(실제 내장 collation fastcmp, ti = 파라미터 ∥ CHAR) | PR#9185(CBRD-28355) 계약 14건(결함 없음) — head d8417bc62 14/14, base e0cedd824 14 FAIL = 네 함수 신설(`unitseam_absent`). 변이 3종(비엄격 비교·넘침 분기·ti 의 CHAR) 감도 |
 | `query/expr_compile.runs_walker` | expr_scan_pred_kid_runs_query·부작용 walker | PR#8196 D-01 — 계약 4 + [defect] 4(CASE/IF/DECODE/T_PREDICATE 술어를 안 봄) |
 | `query/g_query_aggregate.slab_sketch` | 그룹 slab·키 스케치 | PR#8196 그룹 G — 계약 11 |
 | `query/k_query_executor.hash_merge_errors` | qexec_gby_hash_merge 오류 경로·표본 S_ERROR | PR#8196 K-01·K-02 — [defect] 2 + 계약 3(fix_k01_k02.diff 변이로 [defect] 만 FAIL) |

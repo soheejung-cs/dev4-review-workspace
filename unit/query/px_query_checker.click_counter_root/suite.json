@@ -1,0 +1,27 @@
+{
+ "name": "px_query_checker click counter — INCR/DECR (selected_upd_list) on a node below the root disables statement-wide parallel subquery execution; on the root it keeps the statement eligible",
+ "file": "src/query/parallel/px_query_execute/px_query_checker.cpp",
+ "mode": "cs",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "watch": [
+  "src/query/parallel/px_query_execute/px_query_checker.hpp",
+  "src/query/parallel/px_sp_eligibility.hpp",
+  "src/query/xasl.h",
+  "src/xasl/xasl_predicate.hpp"
+ ],
+ "fakes": "None: every function under test is real (check_parallel_subquery_possible, xasl_checker::is_parallel_executable / add_xasl_recursive / check_xasl_node / check_xasl_recursive / mark_sp_blocks). Auto-stubbed, never called: er_set. XASL built as xasl_generation.c builds it: nodes zeroed then option Q_ALL / scan_op_type S_SELECT / parallelism -1 (regu_init); every uncorrelated query node, the statement root included, flagged XASL_ZERO_CORR_LEVEL (24408-24410); heap spec TARGET_CLASS + ACCESS_METHOD_SEQUENTIAL; UNION_PROC with proc.union_.left/right and both operands on aptr_list (pt_to_union_proc 23349, pt_set_aptr 23378); click counter = a SELUPD_LIST on the block's own xasl (pt_to_outlist(..., &xasl->selected_upd_list), 20728; pt_add_click_counter_class_oids walks union arms, 10539). Eligibility needs two aptr jobs (m_aptr_set.size () < 2 -> false), so the eligible shapes carry two uncorrelated subqueries.",
+ "note": "Mode cs, not server: cs/ and sa/ build px_query_checker.cpp, cubrid/ does not; the client calls check_parallel_subquery_possible () at xasl_generation.c 24961 and 30968. Contract suite (no finding): the three 'TO-BE (base differs)' cases FAIL at base 7f707af0c and PASS at head dba025e00 — that is the PR's intended change, not a regression. Once PR#9210 is merged, base and head both PASS.",
+ "origin": {
+  "pr": 9210,
+  "jira": "CBRD-28709",
+  "finding": "contract",
+  "reviewed_head": "dba025e00",
+  "base": "7f707af0c",
+  "date": "2026-12-15"
+ },
+ "requires": [
+  "check_parallel_subquery_possible"
+ ]
+}
