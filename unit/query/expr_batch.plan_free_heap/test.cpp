@@ -12,8 +12,8 @@
  *       not the context's goes back to the private heap at the plan's free, the context's ones go with the context,
  *       nothing is freed twice
  *   P2  [contract] a plan whose arrays all fit the context: its free touches the private heap not at all
- *   P3  [contract] (PR#9229 review, G5-01 / G6-01) the address range runs out while the plan is built: its context
- *       refuses, eb_plan_alloc () and eb_grow () take the arrays from the thread's current context (the request
+ *   P3  [contract] (PR#9229 review, G5-01 / G6-01) the system gives no more segments while the plan is built: its
+ *       context refuses, eb_plan_alloc () and eb_grow () take the arrays from the thread's current context (the request
  *       context's stand-in) -- chunks of a context, but not of the plan's.  The plan's free gives every one of them
  *       back to that context: the next requests of the same size get those very chunks.  (Before the fix the free
  *       skipped every pointer of any context, so they stayed until the request's end, and a server debug build's
@@ -25,8 +25,13 @@
  * Real code: expr_batch.c (unit under test), memory_context.c, memory_alloc.c (SA db_private_*).  Faked: the lea heap
  * (hl_lea_alloc/realloc/free over malloc, counting live blocks -- what the test checks), the obstack heap
  * (hl_register_ostk_heap/hl_ostk_alloc/hl_unregister_ostk_heap over malloc, counting live heaps), er_set () (counts),
- * db_is_utility_thread () (false), db_on_server (1).  Contexts: range 64 MiB, thread cache 256 KiB,
- * memctx_bypass_size 64 KiB (the parameter's minimum), so small arrays cross it.
+ * db_is_utility_thread () (false), db_on_server (1), mmap () (the system call, or a refusal while a case says the
+ * system has no memory for a segment: use_up_segments ()).  Contexts: thread cache 256 KiB, memctx_bypass_size 64 KiB
+ * (the parameter's minimum), so small arrays cross it.
+ *
+ * 2026-12-15, the redesigned backend (segments mapped on demand; engine aef53005c): there is no reserved range to use
+ * up any more.  A context has no block left when the pool has no free block of its kind and the system maps no new
+ * segment -- P3 and P4 make that state by refusing mmap () and taking every free block into a hog context.
  */
 #include "catch.hpp"
 
@@ -36,11 +41,16 @@
 #include "memory_context.h"
 #include "error_code.h"
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
 #include <vector>
+
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 /* ---- fakes ---- */
 bool
@@ -134,6 +144,29 @@ hl_unregister_ostk_heap (UINTPTR heap_id)
   g_ostk.erase (it);
 }
 
+/* the system's mmap (), or its refusal: while g_refuse_map is set the backend gets no new segment (and no page for its
+ * own tables), as when the system has no memory left.  glibc's own mappings do not come through here. */
+static bool g_refuse_map = false;
+static int g_refused_maps = 0;
+
+extern "C" void *
+mmap (void *addr, size_t length, int prot, int flags, int fd, off_t offset) noexcept
+{
+  if (g_refuse_map)
+    {
+      g_refused_maps++;
+      errno = ENOMEM;
+      return MAP_FAILED;
+    }
+  return (void *) syscall (SYS_mmap, addr, length, prot, flags, fd, offset);
+}
+
+/* the error log line the backend writes when the system refuses a segment (memctx_log_refusal ()) */
+extern "C" void
+_er_log_debug (const char *, const int, const char *, ...)
+{
+}
+
 static int g_er_set = 0;
 
 extern "C" void
@@ -153,30 +186,18 @@ void *unitseam_plan_arena_line (void *plan, size_t bytes, bool *from_obstack, bo
 
 static const size_t BYPASS = (size_t) 64 << 10;
 
+static void segments_again ();
+
 static void
 setup ()
 {
-  static const MEMCTX_CONFIG config = { true, (size_t) 64 << 20, (size_t) 256 << 10, BYPASS };
+  /* enable, thread cache, bypass, no request context (the cases set the thread's current context themselves) */
+  static const MEMCTX_CONFIG config = { true, (size_t) 256 << 10, BYPASS, false };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
   REQUIRE (memctx_Bypass_size == BYPASS);
   private_heap_id = 1;
-  /* A slot keeps the kind that took it first (memctx_global_get ()): P3 and P4 use the whole range up with GENERAL
-   * runs, after which a row context gets a block only from a run that was a row context's before.  Three such runs
-   * are made here, once, for P4's arena. */
-  static bool row_runs = false;
-  if (!row_runs)
-    {
-      MEMCTX *row = memctx_create (nullptr, "row_runs", MEMCTX_ROW, nullptr);
-      REQUIRE (row != nullptr);
-      for (int i = 0; i < 3; i++)
-	{
-	  REQUIRE (memctx_alloc (row, (size_t) 48 << 10) != nullptr);
-	}
-      memctx_delete (row);
-      memctx_thread_trim (&memctx_Sa_thread);
-      row_runs = true;
-    }
+  segments_again ();		/* a case that stopped early leaves the system refusing */
 }
 
 TEST_CASE ("P1 arrays above the threshold go back to the private heap at the plan's free", "[contract]")
@@ -226,22 +247,40 @@ TEST_CASE ("P2 a plan within the context leaves the private heap alone", "[contr
   CHECK (memctx_Sa_thread.live_contexts == 0);
 }
 
-/* every run of the range into one context: 32 KiB chunks (a run each) until none is left, the thread's cache
- * included.  The caller deletes the context to give the range back. */
-static MEMCTX *
-use_up_range ()
+/* The system gives no more segments from here on, and every free block of a kind goes into contexts of its own:
+ * the thread's cache is given to the pool, and root contexts (8 KiB each, the smallest block: the pool splits what
+ * it has down to it) are made until none comes.  A context that needs a block from now on gets none, whatever the
+ * order it asks -- the contexts made before keep what their blocks still hold.  segments_again () undoes it. */
+static std::vector<MEMCTX *> g_hogs;
+
+static void
+use_up_segments (MEMCTX_KIND kind)
 {
-  MEMCTX *hog = memctx_create (nullptr, "hog", MEMCTX_GENERAL, nullptr);
-  REQUIRE (hog != nullptr);
-  int n = 0;
-  while (memctx_alloc (hog, (size_t) 32 << 10) != nullptr)
+  g_refuse_map = true;
+  memctx_thread_release (&memctx_Sa_thread);
+  for (;;)
     {
-      n++;
-      REQUIRE (n < 100000);
+      MEMCTX *hog = memctx_create (nullptr, "hog", kind, nullptr);
+
+      if (hog == nullptr)
+	{
+	  break;
+	}
+      g_hogs.push_back (hog);
+      REQUIRE (g_hogs.size () < 100000);
     }
-  /* and no run for a new context either */
-  REQUIRE (memctx_create (nullptr, "none", MEMCTX_GENERAL, nullptr) == nullptr);
-  return hog;
+  REQUIRE (g_refused_maps > 0);
+}
+
+static void
+segments_again ()
+{
+  g_refuse_map = false;
+  for (MEMCTX *hog : g_hogs)
+    {
+      memctx_delete (hog);
+    }
+  g_hogs.clear ();
 }
 
 TEST_CASE ("P3 arrays the plan's context refused go back to the context that gave them", "[contract]")
@@ -249,16 +288,33 @@ TEST_CASE ("P3 arrays the plan's context refused go back to the context that gav
   setup ();
   MEMCTX *exec = memctx_create (nullptr, "exec", MEMCTX_GENERAL, nullptr);
   REQUIRE (exec != nullptr);
-  /* the request context's stand-in: what db_private_alloc () takes from outside a window; it has its block before
-   * the range runs out */
+  /* the request context's stand-in: what db_private_alloc () takes from outside a window.  A request context that
+   * has served a request holds blocks with freed chunks of every size: made so here, before the system stops giving
+   * segments (a context's first block is 8 KiB, less than the plan's arrays take) */
   MEMCTX *base = memctx_create (nullptr, "request", MEMCTX_GENERAL, nullptr);
   REQUIRE (base != nullptr);
+  {
+    std::vector<void *> warm;
+    for (size_t size = 16; size <= 16384; size *= 2)
+      {
+	for (int i = 0; i < 24; i++)
+	  {
+	    void *p = memctx_alloc (base, size);
+	    REQUIRE (p != nullptr);
+	    warm.push_back (p);
+	  }
+      }
+    for (void *p : warm)
+      {
+	memctx_free (p);
+      }
+  }
   MEMCTX *saved = memctx_thread_switch (&memctx_Sa_thread, base);
   const size_t live0 = g_live.size ();
   void *plan = unitseam_plan_new (exec);
   REQUIRE (plan != nullptr);
 
-  MEMCTX *hog = use_up_range ();
+  use_up_segments (MEMCTX_GENERAL);
   REQUIRE (unitseam_plan_ctx_fill (plan));	/* the plan's context: full, and no block to come */
 
   const size_t BYTES = 1024;
@@ -292,7 +348,7 @@ TEST_CASE ("P3 arrays the plan's context refused go back to the context that gav
   CHECK (g_bad_free == 0);
 
   (void) memctx_thread_switch (&memctx_Sa_thread, saved);
-  memctx_delete (hog);
+  segments_again ();
   memctx_delete (base);
   memctx_delete (exec);
   memctx_thread_trim (&memctx_Sa_thread);
@@ -318,8 +374,8 @@ TEST_CASE ("P4 a line the arena's context has no block for comes from the obstac
   CHECK (!from_obstack);
   CHECK (memctx_owns_ptr (line0));
 
-  MEMCTX *hog = use_up_range ();
-  /* lines until the arena's block is used up: the next one needs a block the range does not have */
+  use_up_segments (MEMCTX_ROW);
+  /* lines until the arena's block is used up: the next one needs a block neither the pool nor the system has */
   void *line = nullptr;
   int n = 0;
   do
@@ -337,7 +393,7 @@ TEST_CASE ("P4 a line the arena's context has no block for comes from the obstac
 
   unitseam_plan_free (plan);
   CHECK (g_ostk.size () == heaps0);	/* the obstack went with the plan */
-  memctx_delete (hog);
+  segments_again ();
   memctx_delete (exec);
   memctx_thread_trim (&memctx_Sa_thread);
   CHECK (memctx_Sa_thread.live_contexts == 0);

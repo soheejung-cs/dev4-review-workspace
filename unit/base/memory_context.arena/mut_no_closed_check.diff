@@ -1,0 +1,13 @@
+diff --git a/src/base/memory_context.c b/src/base/memory_context.c
+index 9c642f7c5..ed9ba5d3a 100644
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -2848,7 +2848,7 @@ memctx_free_routed_slow (MEMCTX_THREAD * ts, void *ptr)
+ 	   * thread, or one no context holds any more, is not looked into: its address passes as a row window's value
+ 	   * does.  Nothing of the block is read, nor of the context, which may lie in it */
+ 	  head = memctx_unit_head (unit, ptr, page);
+-	  if (MEMCTX_ATOMIC_LOAD (&head->owner) == ts && ((uintptr_t) head->ctx & MEMCTX_HEAD_CLOSED) != 0)
++	  if (false && MEMCTX_ATOMIC_LOAD (&head->owner) == ts && ((uintptr_t) head->ctx & MEMCTX_HEAD_CLOSED) != 0)
+ 	    {
+ 	      /* not remembered below: the arena's next pointer to come here is told too */
+ 	      memctx_refused ("a free of a closed arena's pointer: it left its operator", ptr);

@@ -76,7 +76,8 @@ or_get_set (OR_BUF *, struct tp_domain *)
 static void
 setup ()
 {
-  static const MEMCTX_CONFIG config = { true, (size_t) 64 << 20, (size_t) 256 << 10, (size_t) 1 << 20 };
+  /* enable, thread cache, bypass, no request context (MEMCTX_CONFIG lost its reserve size with the reserved range) */
+  static const MEMCTX_CONFIG config = { true, (size_t) 256 << 10, (size_t) 1 << 20, false };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
   if (private_heap_id == 0)
@@ -158,7 +159,7 @@ TEST_CASE ("S3 control: an allocation made in the window is the row context's", 
   void *p = db_private_alloc (NULL, 256);
   REQUIRE (p != nullptr);
   CHECK (memctx_owns_ptr (p));
-  CHECK (memctx_block_of (p)->owner == row);
+  CHECK (memctx_ptr_context (&memctx_Sa_thread, p) == row);
   memset (p, 0x5a, 256);
   memctx_reset (row);
   /* the rewind hands the same bytes to the next row's values */

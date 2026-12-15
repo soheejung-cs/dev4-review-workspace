@@ -97,8 +97,8 @@ unitseam_plan_free (void *p)
   expr_batch_plan_free (NULL, (EXPR_BATCH_PLAN *) p);
 }
 
-/* the plan's context filled up to its last byte for every size class: with no run left in the range its next request
- * is refused.  true when a request of 16 bytes is refused in the end */
+/* the plan's context filled up to its last byte for every size class: with no free block left and no segment to come
+ * its next request is refused.  true when a request of 16 bytes is refused in the end */
 bool
 unitseam_plan_ctx_fill (void *p)
 {

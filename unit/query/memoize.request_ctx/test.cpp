@@ -18,8 +18,9 @@
  *       before come from the context, those put after from the fixed allocator and malloc (alloc_key (),
  *       alloc_value ()); every entry is found again, and the clear gives each back by its address -- no chunk
  *       refused, no check failed, the context gone.  (A free routed the wrong way is a free () of a context's chunk
- *       or a context free of a malloc'd block: the case dies there.)  Last in the file: it uses the whole range up
- *       with GENERAL runs, which keep their kind.
+ *       or a context free of a malloc'd block: the case dies there.)  The context runs out when the system gives no
+ *       segment and no free block is left (the redesigned backend, engine aef53005c: there is no reserved range to
+ *       use up): the case refuses mmap () and takes every free GENERAL block into contexts of its own.
  *   M7  [contract] (PR#9229 review comment 4924474671) a storage whose context is alive on another thread, cleared
  *       there against the contract (a release build; a debug build stops at the assert): the clearing thread deletes
  *       no context and destroys nothing, and the storage is destroyed and freed by the context's thread when the
@@ -48,7 +49,8 @@
  * Real code: memory_context.c (TU), memoize.cpp (extra: memoize::storage, clear_memoize_storage ()),
  * subquery_cache.c (extra: sq_cache_initialize (), sq_cache_destroy ()), memory_hash.c (extra: mht_*).  Faked:
  * memctx_get_thread_state () (thread_local), memctx_check_failed () (counts), memctx_debug_log_bypass () (no log),
- * memctx_server_work_mem_limit () (64 GiB), _er_log_debug () (no log), db_change_private_heap () (no heap),
+ * memctx_server_work_mem_limit () (64 GiB), _er_log_debug () (no log), mmap () (the system call, or a refusal while
+ * M6 says the system has no memory for a segment), db_change_private_heap () (no heap),
  * cubthread::get_entry () (passed
  * along only), the fixed heap of mht (malloc), prm_Def (max_subquery_cache_size 2 MB, er_log_debug no).  Storages are
  * match-only with no key column (no DB_VALUE is copied), so no primitive type code runs; the caches hold no entry.
@@ -77,12 +79,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 /* ---- fakes ---- */
 static thread_local MEMCTX_THREAD tl_state;
@@ -108,10 +115,27 @@ memctx_debug_log_bypass (INT64, size_t)
 {
 }
 
-/* the range running out is logged once (M6 uses it up) */
+/* the system refusing a segment is logged (M6 makes it refuse) */
 void
 _er_log_debug (const char *, const int, const char *, ...)
 {
+}
+
+/* the system's mmap (), or its refusal: while g_refuse_map is set the backend gets no new segment (and no page for its
+ * own tables), as when the system has no memory left.  glibc's own mappings do not come through here. */
+static std::atomic<bool> g_refuse_map {false};
+static std::atomic<int> g_refused_maps {0};
+
+extern "C" void *
+mmap (void *addr, size_t length, int prot, int flags, int fd, off_t offset) noexcept
+{
+  if (g_refuse_map)
+    {
+      g_refused_maps++;
+      errno = ENOMEM;
+      return MAP_FAILED;
+    }
+  return (void *) syscall (SYS_mmap, addr, length, prot, flags, fd, offset);
 }
 
 uint64_t
@@ -269,7 +293,8 @@ static const bool params_booted = boot_params ();
 static void
 backend ()
 {
-  static const MEMCTX_CONFIG config = { true, (size_t) 128 << 20, (size_t) 256 << 10, (size_t) 1 << 20, true };
+  /* enable, thread cache, bypass, request context */
+  static const MEMCTX_CONFIG config = { true, (size_t) 256 << 10, (size_t) 1 << 20, true };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
 }
@@ -600,13 +625,12 @@ TEST_CASE ("C2 a subquery cache's context: deleted by its destroy, or forgotten 
   free (c);
 }
 
-/* what this thread holds in the server's work memory (S is the sum of this over the threads): its contexts' blocks,
- * the runs it keeps, and what its grants hold */
+/* what this thread holds in the server's work memory (S is the sum of this over the threads, and of the pool's free
+ * pages): its contexts' blocks, the blocks it keeps, and what its grants hold */
 static int64_t
 thread_share ()
 {
-  return (int64_t) tl_state.mem_allocated + (int64_t) tl_state.cached_bytes + (int64_t) tl_state.pending_bytes
-    + tl_state.reserved;
+  return (int64_t) tl_state.mem_allocated + (int64_t) tl_state.cached_bytes + tl_state.reserved;
 }
 
 static int64_t
@@ -790,7 +814,7 @@ TEST_CASE ("C3 a subquery cache with entries under an execution context", "[cont
   REQUIRE (key != nullptr);
   CHECK (tl_state.current == req);
   REQUIRE (memctx_owns_ptr (key));
-  CHECK (memctx_block_of (key)->owner == ctx);
+  CHECK (memctx_ptr_context (&tl_state, key) == ctx);
   REQUIRE (sq_put (entry_p (), key, &f.node, &f.regu) == NO_ERROR);
   CHECK (tl_state.current == req);
   CHECK (memctx_mem_allocated (req, false) == req_blocks);	/* nothing of the cache's went to the request context */
@@ -1056,13 +1080,25 @@ TEST_CASE ("M6 a storage whose context ran out frees each entry where it came fr
   const size_t ctx_bytes = memctx_mem_allocated (ctx, false);
   CHECK (ctx_bytes > 0);
 
-  /* the range runs out, and the storage's context is filled to its last byte: its next request is refused */
-  MEMCTX *hog = memctx_create (nullptr, "hog", MEMCTX_GENERAL, nullptr);
-  REQUIRE (hog != nullptr);
-  for (int n = 0; memctx_alloc (hog, (size_t) 32 << 10) != nullptr; n++)
+  /* the system gives no more segments, and every free GENERAL block goes into contexts of its own (the thread's
+   * cache to the pool first; a root context takes 8 KiB, the smallest block, which the pool splits what it has down
+   * to): the storage's context gets no block from now on, whatever the order it asks.  Then it is filled to its last
+   * byte: its next request is refused */
+  std::vector<MEMCTX *> hogs;
+  g_refuse_map = true;
+  memctx_thread_release (&tl_state);
+  for (;;)
     {
-      REQUIRE (n < 100000);
+      MEMCTX *hog = memctx_create (nullptr, "hog", MEMCTX_GENERAL, nullptr);
+
+      if (hog == nullptr)
+	{
+	  break;
+	}
+      hogs.push_back (hog);
+      REQUIRE (hogs.size () < 100000);
     }
+  REQUIRE (g_refused_maps > 0);
   for (size_t size = 4096; size >= 16; size /= 2)
     {
       while (memctx_alloc (ctx, size) != nullptr)
@@ -1091,7 +1127,11 @@ TEST_CASE ("M6 a storage whose context ran out frees each entry where it came fr
   CHECK (memctx_foreign_free_count () == refused);
   CHECK (g_check_failed == 0);
 
-  memctx_delete (hog);
+  g_refuse_map = false;
+  for (MEMCTX *hog : hogs)
+    {
+      memctx_delete (hog);
+    }
   memctx_delete (&exec);
   tl_state.query = nullptr;
   CHECK (tl_state.live_contexts == live);

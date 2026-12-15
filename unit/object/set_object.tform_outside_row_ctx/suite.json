@@ -20,7 +20,7 @@
   "src/base/object_representation.h"
  ],
  "fakes": "or_get_set(언팩 — 그때의 현재 컨텍스트를 기록하고 이미지를 db_private_alloc 으로 만든다: col_expand_array/new_block 과 같은 할당 경로), db_is_utility_thread(false), db_on_server(1), prm_Def(use_system_malloc·er_log_debug no). 그 밖은 실코드: set_object.c(대상 TU), memory_context.c, memory_alloc.c(SA db_private_*), lea_heap.c(+malloc_2_8_3.c).",
- "note": "S1·S2 [contract], S3 [control]. 수정 전(caf16bbc0)에는 S1 FAIL(언팩 때 현재 컨텍스트가 행 컨텍스트, 이미지가 memctx 소유) — release 는 독성 덮기가 없어 rewind 뒤 바이트 검사는 통과한다(debug 는 0x7f). 재현 원본: CTP sql _13_issues/_12_2h/bug_bts_7769.sql 의 debug 코어(59f29ae3b) — col->array 가 scan_row 행 컨텍스트 keeper 블록의 첫 할당(reset_ptr)이었고 0x7f 로 덮여 있었다.",
+ "note": "S1·S2 [contract], S3 [control]. 수정 전(caf16bbc0)에는 S1 FAIL(언팩 때 현재 컨텍스트가 행 컨텍스트, 이미지가 memctx 소유) — release 는 독성 덮기가 없어 rewind 뒤 바이트 검사는 통과한다(debug 는 0x7f). 재현 원본: CTP sql _13_issues/_12_2h/bug_bts_7769.sql 의 debug 코어(59f29ae3b) — col->array 가 scan_row 행 컨텍스트 keeper 블록의 첫 할당(reset_ptr)이었고 0x7f 로 덮여 있었다. (2026-12-16, 엔진 aef53005c 재설계 백엔드) compile-error 로 보이던 원인은 suite 쪽이다: memctx_block_of 가 memory_context.c 의 static 이 됐고(S3 — memctx_ptr_context 로 바꿈) MEMCTX_CONFIG 에서 reserve_size 가 빠졌다(초기화 목록 수정). 계약·검사는 그대로.",
  "origin": {
   "jira": "CBRD-28848",
   "finding": "CTP sql debug 크래시(bug_bts_7769) — 바깥 행 컬렉션의 지연 언팩이 안쪽 스캔 행 컨텍스트에 들어감",
@@ -28,7 +28,8 @@
   "date": "2026-12-11",
   "verified": [
    "3ca889a4b release·debug 빌드 트리 플래그: S1~S3 3/3 PASS",
-   "caf16bbc0(수정 전) release: S1 FAIL(g_current_at_unpack 가 행 컨텍스트, memctx_owns_ptr true), S2·S3 PASS"
+   "caf16bbc0(수정 전) release: S1 FAIL(g_current_at_unpack 가 행 컨텍스트, memctx_owns_ptr true), S2·S3 PASS",
+   "9cb6c000c(aef53005c + 닫힌 아레나·행 창 스위치) release·debug: S1~S3 3/3 PASS"
   ]
  }
 }
