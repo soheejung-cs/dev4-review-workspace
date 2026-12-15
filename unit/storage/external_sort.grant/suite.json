@@ -1,0 +1,27 @@
+{
+ "name": "CBRD-28848 외부 정렬 버퍼의 작업 메모리 그랜트(PR#9229 리뷰 본문 표 11) — sort_listfile () 이 버퍼를 받은 뒤 그 크기로 그랜트를 받고(하한 == 상한: 크기는 그랜트가 정하지 않는다) 끝나는 자리에서 한 번 놓는다: 정상 종료·입력 오류(인터럽트 포함)·출력 오류. 병렬 정렬은 sort_copy_sort_param () 의 사본이 그랜트를 쥐지 않고 주 SORT_PARAM 의 그랜트가 (워커 수 + 1) × 버퍼를 센다(8쪽 미만이면 8쪽으로 늘어난 크기로)",
+ "file": "src/storage/external_sort.c",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [],
+ "requires": [
+  "sort_count_buffers"
+ ],
+ "watch": [
+  "src/storage/external_sort.c",
+  "src/base/memory_context.h"
+ ],
+ "fakes": "memctx_grant_acquire/memctx_grant_release(호출 기록 + 쥔 합 — 할당기 내부와 무관하게 정렬의 계약만 본다), qfile_sort_nk_key_info(NULL), file_find_nth_cursor_reset, prm_Def(sort_buffer_pages 128), db_User_page_size·db_Io_page_size(16KiB), er_set·er_errid(마지막 오류), db_private_alloc·db_private_free(malloc), cuberr::context::get_thread_local_context(주소만 저장). SORT_PARAM 이 TU 안 정의라 X4 는 hooks.cpp(appendix)의 sort_hook_copy 로 부른다. 정렬은 SORT_GROUP_BY + px 인자 NULL 로 한 스레드.",
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "PR#9229 리뷰 본문 표 11·권고 2(외부 정렬 편입), 수정목록 2-7",
+  "date": "2026-12-15",
+  "verified": [
+   "87208a933(3d92c1613 포함) release 4/4 · debug 4/4 PASS, stub 호출 0",
+   "변이(release): mut_sort_copy_keeps_grant(sort_copy_sort_param 이 사본의 그랜트를 지우지 않음) → X4 FAIL, mut_sort_no_release(cleanup 의 release 삭제) → X1~X4 FAIL"
+  ]
+ },
+ "note": "병렬 워커가 실제로 도는 경로(SORT_EXECUTE_PARALLEL)와 malloc 실패 출구는 이 suite 로 못 돈다 — 출구는 코드로 확인(sort_listfile 의 goto cleanup 5곳 + 정상 낙하가 모두 cleanup: 의 release 를 지난다, 버퍼를 받기 전 return 2곳은 그랜트 전)."
+}

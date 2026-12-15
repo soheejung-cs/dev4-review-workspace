@@ -37,6 +37,11 @@
  *       8 MiB taken in a row with L = 64 MiB, nothing reserved by any of them, sum to at most L + one ceiling, the
  *       later ones are smaller, the last ones 0; the same from 8 threads at once (the grant is decided and counted
  *       in one step); before the fix every one of them was 8 MiB (256 MiB against an L of 64)
+ *   B12 [contract] (PR#9229 review table item 12, G11-03) an execution's parallel workers count in its budget: a
+ *       worker's task joins the budget (memctx_budget_join ()), the grants it takes come out of what the budget has
+ *       left -- by compare and swap, so workers starting together cannot each take the same remainder -- and go back
+ *       on the worker inside the task; the sum is the budget plus a floor per operator that found it used up.  No
+ *       budget to join: as before.  A task run on the pushing thread keeps that thread's budget.
  *   B10 [contract] no double count: reserve within the grant, shrink, memctx_grant_in_context and release each move
  *       the thread's exact sum to max (bytes - in_context, reserved) of the grant, never to bytes + reserved; a
  *       shrink gives the difference back at once; a grant not held moves nothing
@@ -666,6 +671,134 @@ TEST_CASE ("B9 operators starting together cannot all take their ceilings", "[co
     }
   CHECK (memctx_hook_server_reserved_raw () == raw0);
   g_limit = 1024 * GIB;
+}
+
+TEST_CASE ("B12 an execution's workers count their grants in its budget", "[contract]")
+{
+  g_limit = 1024 * GIB;		/* no safety net here: the budget alone decides */
+  flush ();
+  const INT64 raw0 = memctx_hook_server_reserved_raw ();
+  const int checks0 = g_check_failed.load ();
+  const uint64_t Q = 32 * MIB, CEILING = 8 * MIB, FLOOR = 256 * 1024;
+  MEMCTX_BUDGET budget;
+  memctx_budget_begin (&tl_state, &budget, Q);
+
+  /* the leader's operator first, as a parallel scan's GROUP BY takes its table's grant before the workers start */
+  MEMCTX_GRANT leader;
+  memset (&leader, 0, sizeof (leader));
+  REQUIRE (memctx_grant_acquire (nullptr, &leader, CEILING, FLOOR) == CEILING);
+  CHECK (budget.granted == CEILING);
+
+  /* eight workers' tasks: each joins the budget, starts four operators with the others, clears them, leaves */
+  enum { T = 8, PER = 4 };
+  static MEMCTX_GRANT wg[T][PER];
+  memset (wg, 0, sizeof (wg));
+  std::atomic<uint64_t> total {0};
+  std::atomic<int> ready {0}, at_floor {0}, joined_ok {0};
+  std::atomic<bool> go {false}, clear {false};
+  std::thread th[T];
+  for (int t = 0; t < T; t++)
+    {
+      th[t] = std::thread ([&, t] ()
+      {
+	MEMCTX_BUDGET *saved = memctx_budget_join (&tl_state, &budget);
+
+	if (saved == nullptr && tl_state.account == &budget)
+	  {
+	    joined_ok++;
+	  }
+	ready++;
+	while (!go.load ())
+	  {
+	    std::this_thread::yield ();
+	  }
+	for (int i = 0; i < PER; i++)
+	  {
+	    const uint64_t bytes = memctx_grant_acquire (nullptr, &wg[t][i], CEILING, FLOOR);
+
+	    total += bytes;
+	    if (bytes == FLOOR)
+	      {
+		at_floor++;
+	      }
+	  }
+	ready--;
+	while (!clear.load ())
+	  {
+	    std::this_thread::yield ();
+	  }
+	/* half shrink first (a hash list scan's table), all release: on the thread that took them, inside the task */
+	for (int i = 0; i < PER; i++)
+	  {
+	    if (i % 2 == 0)
+	      {
+		memctx_grant_shrink (nullptr, &wg[t][i], wg[t][i].bytes / 2);
+	      }
+	    memctx_grant_release (nullptr, &wg[t][i]);
+	  }
+	memctx_budget_leave (&tl_state, &budget, saved);
+	if (tl_state.account != nullptr || tl_state.reserved != 0)
+	  {
+	    joined_ok--;
+	  }
+	memctx_thread_trim (&tl_state);
+      });
+    }
+  while (ready.load () != T)
+    {
+      std::this_thread::yield ();
+    }
+  go = true;
+  while (ready.load () != 0)
+    {
+      std::this_thread::yield ();
+    }
+  CHECK (joined_ok.load () == T);
+  /* the workers' grants are in the budget with the leader's: taken from what it had left by compare and swap, so
+   * no two workers took the same remainder -- the sum is the budget and a floor for each operator that found it used
+   * up, never T x PER ceilings (256 MiB, what the workers got before they shared the budget) */
+  const uint64_t sum = CEILING + total.load ();
+  CHECK (MEMCTX_ATOMIC_LOAD (&budget.granted) == sum);
+  CHECK (sum <= Q + (uint64_t) at_floor.load () * FLOOR);
+  CHECK (sum >= Q);
+  CHECK (at_floor.load () >= T * PER - 4);	/* 24 MiB were left: three ceilings, or a few more cut ones */
+  CHECK (budget.peak == sum);
+  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) sum);
+
+  clear = true;
+  for (int t = 0; t < T; t++)
+    {
+      th[t].join ();
+    }
+  CHECK (joined_ok.load () == T);
+  /* every worker's grant left the budget; the leader's is still there */
+  CHECK (MEMCTX_ATOMIC_LOAD (&budget.granted) == CEILING);
+  CHECK (memctx_hook_server_reserved_raw () == raw0 + (INT64) CEILING);
+  memctx_grant_release (nullptr, &leader);
+  CHECK (budget.granted == 0);
+  memctx_budget_end (&tl_state, &budget);
+  flush ();
+  CHECK (memctx_hook_server_reserved_raw () == raw0);
+  CHECK (g_check_failed.load () == checks0);
+
+  /* a task of a thread outside any execution (no budget to join) is as before: the safety net alone */
+  MEMCTX_BUDGET *saved = memctx_budget_join (&tl_state, nullptr);
+  CHECK (saved == nullptr);
+  MEMCTX_GRANT g;
+  memset (&g, 0, sizeof (g));
+  CHECK (memctx_grant_acquire (nullptr, &g, CEILING, FLOOR) == CEILING);
+  CHECK (g.budget == nullptr);
+  memctx_grant_release (nullptr, &g);
+  memctx_budget_leave (&tl_state, nullptr, saved);
+  /* a task run on the pushing thread itself (no worker free) keeps that thread's budget across it */
+  memctx_budget_begin (&tl_state, &budget, Q);
+  saved = memctx_budget_join (&tl_state, &budget);
+  CHECK (saved == &budget);
+  memctx_budget_leave (&tl_state, &budget, saved);
+  CHECK (tl_state.account == &budget);
+  memctx_budget_end (&tl_state, &budget);
+  CHECK (tl_state.account == nullptr);
+  CHECK (g_check_failed.load () == checks0);
 }
 
 TEST_CASE ("B10 a grant and what its operator reports count once", "[contract]")

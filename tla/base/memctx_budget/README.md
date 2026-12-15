@@ -27,6 +27,8 @@
   python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/after_admit.cfg       --expect ok        --no-deadlock --workers 4
   python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/before_admit.cfg      --expect violation --no-deadlock
   python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/after_cover.cfg       --expect ok        --no-deadlock --workers 4
+  python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/after_workers_q.cfg   --expect ok        --no-deadlock --workers 4
+  python3 tools/tla/tlc_run.py tla/base/memctx_budget/MemCtxBudget.tla --config tla/base/memctx_budget/before_workers_q.cfg  --expect violation --no-deadlock
   ```
 
 ## 무엇을 모델로 했나
@@ -97,6 +99,24 @@ after·after_q 는 `ShrinkVals = {2}` 와 `AdmitBound` 를 더한 판, 나머지
 3상태로 짧아진 이유). 모든 출구의 release(I2)가 더 중요해졌다 — debug 빌드의 `memctx_budget_end`·`ts->reserved` 검사가 잡는 범위는 그대로다.
 모델이 줄인 것: `Start` 의 델타 반영과 CAS 를 한 걸음으로 보았다(코드는 반영 → 읽기 → CAS 재시도; 다른 스레드가 끼면 다시 읽으므로 성공한 CAS 시점의
 한 걸음과 같다). 블록 집계(`in_use`·`cached`)는 여전히 모델 밖이다 — S 의 그 두 항은 relaxed 로드 그대로다.
+
+## 결과 (2026-12-15 2회차, 병렬 워커가 질의 예산에 — 엔진 87208a933, 리뷰 본문 표 12·자기 리뷰 G11-03)
+상수 `WORKERS_IN_Q` 를 더했다(옛 cfg 는 모두 `FALSE` — 행동이 같다: after 6,030,871 · after_q 5,144,787 · after_aptr_small 1,719,424 · after_cover 12,067,651 ·
+after_admit 2,632,083 상태로 전과 같은 수, before·cross·before_aptr 는 같은 위반). `TRUE` 면 job 연산자 j2(t2 = px_query_task 워커)가 t1 실행의 예산에서 받는다
+— 엔진의 `memctx_budget_join ()`(`worker_manager::push_task ()` 가 감싼 `budget_task` 가 작업 시작에 부르고 끝에 `memctx_budget_leave ()`).
+`Start` 는 예산 잔여로 그랜트를 정하고 같은 걸음에 `granted["t1"]` 에 더한다(코드: `budget->granted` CAS → 서버 카운터 CAS, 뒤가 실패하면 예산에서 도로 뺌),
+해제·shrink 는 워커에서 `LiveBud` 로 t1 의 예산을 찾아 뺀다. 새 성질 `QueryCapWithWorkers`: Q > 0 이고 t1 이 실행 중이면 a1·a2·j2 의 그랜트 합 ≤ Q + 하한 × 3.
+
+| cfg | 기대 | 결과 |
+|---|---|---|
+| after_workers_q (`APTR_JOBS`·`WORKERS_IN_Q` = TRUE, Q = 6, Shrink) | 성립 | 성립 — 상태 3,538,636 · 고유 233,063 · 깊이 23 · 31.9s (BudgetExact·BudgetClean·OwnerReleases·ExactAtRest·I1 포함) |
+| before_workers_q (`WORKERS_IN_Q` = FALSE = 3d92c1613 이전, `QueryCapWithWorkers` 만) | 위반 | 위반 — 반례 5상태: t1 Begin → a2 Start(4) → t2 j2 Start(예산 없음: 상한 8) → a1 Start(잔여 2): 합 14 > 6 + 2×3 |
+
+모델이 전제로 둔 것(코드 대조로 확인): (1) `End(t1)` 은 job 연산자가 놓인 뒤에만 — `worker_manager::release_workers ()` 가 작업을 기다리고, 예산은 그 뒤
+`qexec_execute_query ()` 의 scope_exit 에서 끝난다. (2) 워커가 받은 그랜트는 그 작업 안에서 워커가 놓는다 — px_scan_task `finalize ()` 의 clone clear,
+`qexec_clear_xasl_for_parallel_aptr ()`(memoize 는 `release_memoize_grant ()`). 모델이 보지 않는 것: 예산 CAS 를 읽기·더하기 두 걸음으로 쪼갠 변이(단위 B12 의
+변이 `mut_budget_no_cas` 도 창이 좁아 못 잡았다 — 성질은 "Start 가 한 걸음" 이라는 모델의 전제로만 선다), 워커 스레드에서 시작한 중첩 실행의 예산
+(부모의 잔여를 워커마다 따로 읽는다 — 완화로 남김).
 
 ## 왜 처음 판은 CTP 코어의 경로를 못 봤나
 처음 판(7b2f174)은 연산자마다 주인 스레드를 정해 두고 `Exit` 를 주인만 하게 했고, `End(t)` 의 선행 조건을 "그 스레드가 시작한 연산자가 모두 놓였다" 로

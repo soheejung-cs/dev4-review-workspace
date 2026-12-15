@@ -46,6 +46,15 @@
 (*   APTR_RELEASE_ON_WORKER  the job's clear releases the grant before the *)
 (*                  hand-over (bb0cd0369, release_memoize_grant); FALSE is *)
 (*                  c277b9236, where t1 released it -- the CTP core        *)
+(*   WORKERS_IN_Q   PR#9229 review table item 12 (G11-03): the job's       *)
+(*                  worker counts in t1's budget while its task runs       *)
+(*                  (memctx_budget_join: the worker's account is t1's      *)
+(*                  budget).  j2 is granted from what that budget has left *)
+(*                  and added to it in the same step (the compare and swap *)
+(*                  of the budget's granted), and leaves it at its release *)
+(*                  on the worker.  FALSE is before: j2 has no budget and  *)
+(*                  takes its ceiling whatever the query's has left        *)
+(*                  (before_workers_q.cfg)                                 *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, TLC
 
@@ -62,7 +71,8 @@ CONSTANTS Floor,          \* the floor every operator gets (min with its ceiling
           LEAK_ON_ERROR,
           CROSS_RELEASE,
           APTR_JOBS,
-          APTR_RELEASE_ON_WORKER
+          APTR_RELEASE_ON_WORKER,
+          WORKERS_IN_Q
 
 Threads == {"t1", "t2"}
 Ops == {"a1", "a2", "b1", "w2", "j2"}
@@ -109,6 +119,19 @@ Grant(c, f, s, q, g) ==
       withq == IF q = 0 THEN base ELSE Min(base, IF g < q THEN q - g ELSE 0)
   IN Min(Max(withq, f), c)
 
+(* the thread whose execution's budget operator o counts in when it starts on t: t's own, or -- a job's operator on a
+   worker that joined (memctx_budget_join ()) -- t1's, the execution the job works for *)
+Joined(o) == WORKERS_IN_Q /\ o \in JobOps
+BudThread(t, o) == IF Joined(o) THEN "t1" ELSE t
+
+(* memctx_grant_live_budget (): the grant's budget is alive (thread and serial) and on the chain of the thread t that
+   shrinks or releases the grant -- its own execution's, or the budget its task joined *)
+LiveBud(t, o) ==
+  /\ bud[o] # NoBud
+  /\ exec[bud[o][1]] = "run"
+  /\ epoch[bud[o][1]] = bud[o][2]
+  /\ (bud[o][1] = t \/ (Joined(o) /\ t = Owner[o]))
+
 (* memctx_reserve (): exact sum and delta of thread t move by d; the delta goes to the counter past the batch *)
 ReserveOn(t, d) ==
   LET nd == delta[t] + d IN
@@ -122,9 +145,8 @@ ReserveOn(t, d) ==
 (* memctx_grant_release () of o on thread t: what the grant holds back on t, the grant out of its budget when that
    budget is alive on t (memctx_grant_live_budget: thread and serial), the grant zeroed *)
 ReleaseOn(t, o) ==
-  LET live == bud[o] # NoBud /\ bud[o][1] = t /\ exec[t] = "run" /\ epoch[t] = bud[o][2] IN
   /\ ReserveOn(t, -Charge(o))
-  /\ granted' = IF live THEN [granted EXCEPT ![t] = Max(@ - bytes[o], 0)] ELSE granted
+  /\ granted' = IF LiveBud(t, o) THEN [granted EXCEPT ![bud[o][1]] = Max(@ - bytes[o], 0)] ELSE granted
   /\ held' = [held EXCEPT ![o] = FALSE]
   /\ bytes' = [bytes EXCEPT ![o] = 0]
   /\ res' = [res EXCEPT ![o] = 0]
@@ -171,13 +193,14 @@ Start(t, o) ==
   /\ acq[o] < MaxStarts
   /\ IF o \in WorkerOps THEN exec[t] = "idle" ELSE exec[t] = "run"
   /\ o \in JobOps => (APTR_JOBS /\ exec["t1"] = "run" /\ ~handed[o])
-  /\ LET inexec == exec[t] = "run"
+  /\ LET bt == BudThread(t, o)
+         inexec == exec[t] = "run" \/ Joined(o)
          s == IF RESERVE_AT_ACQUIRE THEN server + delta[t] ELSE server
-         g == Grant(CeilOf[o], FloorOf(o), Max(s, 0), IF inexec THEN Q ELSE 0, IF inexec THEN granted[t] ELSE 0)
+         g == Grant(CeilOf[o], FloorOf(o), Max(s, 0), IF inexec THEN Q ELSE 0, IF inexec THEN granted[bt] ELSE 0)
      IN /\ held' = [held EXCEPT ![o] = TRUE]
         /\ bytes' = [bytes EXCEPT ![o] = g]
-        /\ bud' = [bud EXCEPT ![o] = IF inexec THEN <<t, epoch[t]>> ELSE NoBud]
-        /\ granted' = IF inexec THEN [granted EXCEPT ![t] = @ + g] ELSE granted
+        /\ bud' = [bud EXCEPT ![o] = IF inexec THEN <<bt, epoch[bt]>> ELSE NoBud]
+        /\ granted' = IF inexec THEN [granted EXCEPT ![bt] = @ + g] ELSE granted
         /\ acq' = [acq EXCEPT ![o] = @ + 1]
         /\ IF RESERVE_AT_ACQUIRE
              THEN /\ server' = s + g
@@ -204,8 +227,7 @@ Shrink(t, o, b) ==
   /\ ~handed[o]
   /\ b < bytes[o]
   /\ b >= FloorOf(o)
-  /\ LET live == bud[o] # NoBud /\ bud[o][1] = t /\ exec[t] = "run" /\ epoch[t] = bud[o][2] IN
-     granted' = IF live THEN [granted EXCEPT ![t] = Max(@ - (bytes[o] - b), 0)] ELSE granted
+  /\ granted' = IF LiveBud(t, o) THEN [granted EXCEPT ![bud[o][1]] = Max(@ - (bytes[o] - b), 0)] ELSE granted
   /\ ReserveOn(t, ChargeOf(b, res[o], cov[o]) - Charge(o))
   /\ bytes' = [bytes EXCEPT ![o] = b]
   /\ UNCHANGED <<exec, epoch, held, res, bud, cov, handed, acq, rel, foreign>>
@@ -343,7 +365,15 @@ BudgetClean == \A t \in Threads : exec[t] = "idle" => granted[t] = 0
 ExactAtRest == \A t \in Threads : (exec[t] = "idle" /\ \A o \in OpsOf(t) : ~held[o]) => exact[t] = 0
 
 (* with a query budget: the grants alive sum to Q plus a floor per operator at most (contract I2) *)
-QueryCap == Q > 0 => \A t \in Threads : granted[t] <= Q + Floor * Cardinality(OpsOf(t))
+QueryCap ==
+  Q > 0 => \A t \in Threads :
+    granted[t] <= Q + Floor * (Cardinality(OpsOf(t)) + IF WORKERS_IN_Q /\ t = "t1" THEN Cardinality(JobOps) ELSE 0)
+
+(* review table item 12: the query's budget holds for everything that works for the query -- t1's operators and the
+   operators its jobs' workers start -- not for the main thread's alone *)
+QueryCapWithWorkers ==
+  LET mine == {"a1", "a2"} \cup JobOps IN
+  (Q > 0 /\ exec["t1"] = "run") => SumSet(HeldBytes, mine) <= Q + Floor * Cardinality(mine)
 
 (* the relaxation: a delta never reaches the batch without going to the counter *)
 DeltaBound == \A t \in Threads : delta[t] < Batch /\ delta[t] > -Batch

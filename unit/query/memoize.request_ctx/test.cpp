@@ -29,15 +29,35 @@
  *   C2  [contract] a subquery cache under an execution context: a child context; sq_cache_destroy () deletes it; the
  *       execution context going first empties the table and the cache forgets the context, and the destroy that
  *       follows touches no context
+ *   M8  [contract] (PR#9229 review comment 4924474603, G7-01) a storage with a context counts once in the server's
+ *       work memory: its grant is told the context's blocks (in_context) and reserves only what lies outside
+ *       contexts, so the thread's charge is max (bytes - blocks, outside) and S moves by the blocks plus that --
+ *       before the fix the whole size was reserved on top of the blocks.  A storage without a context reserves
+ *       everything, as before.
+ *   C3  [contract] (G14-03, G14-01) a subquery cache with entries under an execution context: sq_make_key () and
+ *       sq_put () switch the cache's context in and back (the thread's current is what it was), the key is the
+ *       context's; the grant is told the context's blocks and reserves only the table's share; the execution context
+ *       going first empties the table through the callback, and the destroy after frees nothing twice
+ *   C4  [contract] (PR#9229 review comment 4924474611) a cache that is granted nothing: no context is made, nothing
+ *       is held in the server's work memory, and the cache is left turned off (a table, enabled false)
+ *   C5  [contract] (G14-01, G14-02) a cache with no context of its own (a parallel worker's): its keys and values
+ *       take the thread's current context (the request context), the grant is told what the entries were counted
+ *       at and reserves the rest; (release) a cache whose context is another thread's is not switched in from this
+ *       thread -- the other thread's current stays what it was
  *
  * Real code: memory_context.c (TU), memoize.cpp (extra: memoize::storage, clear_memoize_storage ()),
  * subquery_cache.c (extra: sq_cache_initialize (), sq_cache_destroy ()), memory_hash.c (extra: mht_*).  Faked:
  * memctx_get_thread_state () (thread_local), memctx_check_failed () (counts), memctx_debug_log_bypass () (no log),
- * memctx_server_work_mem_limit () (64 GiB), db_change_private_heap () (no heap), cubthread::get_entry () (passed
+ * memctx_server_work_mem_limit () (64 GiB), _er_log_debug () (no log), db_change_private_heap () (no heap),
+ * cubthread::get_entry () (passed
  * along only), the fixed heap of mht (malloc), prm_Def (max_subquery_cache_size 2 MB, er_log_debug no).  Storages are
  * match-only with no key column (no DB_VALUE is copied), so no primitive type code runs; the caches hold no entry.
  * M6 alone has a key column and a value column, both INTEGER (object_primitive.c, db_macro.c, object_domain.c,
  * domain_rules.c as extras: the copies, the hash and the identity test of an INTEGER allocate nothing).
+ * M8 and C3-C5 copy VARCHAR values (the keys stay INTEGER: a string's hash needs a collation): db_private_alloc () and
+ * db_private_free () are faked as memory_alloc.c routes them (the thread's current context, else malloc; a free by
+ * its address), the value containers of db_value_copy () (area_alloc ()) are malloc'd, or_db_value_size () is the
+ * value's memory size.
  */
 #include "catch.hpp"
 
@@ -45,11 +65,17 @@
 #include "memory_alloc.h"
 #include "memory_hash.h"
 #include "memoize.hpp"
+#include "area_alloc.h"
+#include "language_support.h"
+#include "object_primitive.h"
+#include "object_representation.h"
+#include "regu_var.hpp"
 #include "subquery_cache.h"
 #include "system_parameter.h"
 #include "thread_entry.hpp"
 #include "xasl.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -79,6 +105,12 @@ memctx_check_failed (const char *what, const void *)
 
 void
 memctx_debug_log_bypass (INT64, size_t)
+{
+}
+
+/* the range running out is logged once (M6 uses it up) */
+void
+_er_log_debug (const char *, const int, const char *, ...)
 {
 }
 
@@ -134,6 +166,91 @@ db_fixed_free (HL_HEAPID, void *ptr)
   free (ptr);
 }
 
+/* db_private_alloc () as memory_alloc.c routes it inside a request: the thread's current context, the heap when there
+ * is none or it refuses; a free by the pointer's address */
+static void *
+fake_private_alloc (size_t size)
+{
+  if (tl_state.current != nullptr)
+    {
+      void *p = memctx_alloc (tl_state.current, size);
+
+      if (p != nullptr)
+	{
+	  return p;
+	}
+    }
+  return malloc (size);
+}
+
+static void
+fake_private_free (void *ptr)
+{
+  if (ptr == nullptr)
+    {
+      return;
+    }
+  if (memctx_owns_ptr (ptr))
+    {
+      (void) memctx_free_checked (&tl_state, ptr);
+      return;
+    }
+  free (ptr);
+}
+
+#if !defined (NDEBUG)
+void *
+db_private_alloc_debug (THREAD_ENTRY *, size_t size, bool, const char *, int)
+{
+  return fake_private_alloc (size);
+}
+
+void
+db_private_free_debug (THREAD_ENTRY *, void *ptr, bool, const char *, int)
+{
+  fake_private_free (ptr);
+}
+#else /* NDEBUG */
+void *
+db_private_alloc_release (THREAD_ENTRY *, size_t size, bool)
+{
+  return fake_private_alloc (size);
+}
+
+void
+db_private_free_release (THREAD_ENTRY *, void *ptr, bool)
+{
+  fake_private_free (ptr);
+}
+#endif /* NDEBUG */
+
+/* the value containers of db_value_copy () */
+void *
+area_alloc (AREA *)
+{
+  return malloc (sizeof (DB_VALUE));
+}
+
+int
+area_free (AREA *, void *ptr)
+{
+  free (ptr);
+  return NO_ERROR;
+}
+
+int
+or_db_value_size (DB_VALUE * var)
+{
+  return (int) sizeof (DB_VALUE) + pr_value_mem_size (var);
+}
+
+/* db_make_string () asks for the system's codeset */
+INTL_CODESET
+lang_charset (void)
+{
+  return INTL_CODESET_ISO88591;
+}
+
 SYSPRM_PARAM prm_Def[PRM_LAST_ID + 1] = { };
 static bool
 boot_params ()
@@ -152,7 +269,7 @@ static const bool params_booted = boot_params ();
 static void
 backend ()
 {
-  static const MEMCTX_CONFIG config = { true, (size_t) 128 << 20, (size_t) 256 << 10, (size_t) 1 << 20, true, 0 };
+  static const MEMCTX_CONFIG config = { true, (size_t) 128 << 20, (size_t) 256 << 10, (size_t) 1 << 20, true };
   static bool once = (memctx_initialize_backend (&config) == NO_ERROR);
   REQUIRE (once);
 }
@@ -481,6 +598,364 @@ TEST_CASE ("C2 a subquery cache's context: deleted by its destroy, or forgotten 
   sq_cache_destroy (entry_p (), c);
   memctx_thread_trim (&tl_state);
   free (c);
+}
+
+/* what this thread holds in the server's work memory (S is the sum of this over the threads): its contexts' blocks,
+ * the runs it keeps, and what its grants hold */
+static int64_t
+thread_share ()
+{
+  return (int64_t) tl_state.mem_allocated + (int64_t) tl_state.cached_bytes + (int64_t) tl_state.pending_bytes
+    + tl_state.reserved;
+}
+
+static int64_t
+charge_of (const MEMCTX_GRANT & g)
+{
+  const int64_t ahead = (g.bytes > g.in_context) ? (int64_t) (g.bytes - g.in_context) : 0;
+
+  return std::max (ahead, g.reserved);
+}
+
+TEST_CASE ("M8 a storage with a context counts once in the server's work memory", "[contract]")
+{
+  backend ();
+  const int live = tl_state.live_contexts;
+  MEMCTX exec;
+  REQUIRE (memctx_init_lazy (&exec, "qexec_execute_query", MEMCTX_GENERAL, nullptr) == NO_ERROR);
+  tl_state.query = &exec;
+
+  /* an INTEGER key column and a VARCHAR value column of 1 KiB: the value's copy is the storage's context's */
+  static char text[1024];
+  memset (text, 'x', sizeof (text) - 1);
+  DB_VALUE key_src, val_slot;
+  db_make_int (&key_src, 0);
+  db_make_string (&val_slot, text);
+  qproc_db_value_list val_node;
+  memset (&val_node, 0, sizeof (val_node));
+  val_node.val = &val_slot;
+  VAL_LIST val_list;
+  memset (&val_list, 0, sizeof (val_list));
+  val_list.valp = &val_node;
+  val_list.val_cnt = 1;
+
+  for (int with_ctx = 1; with_ctx >= 0; with_ctx--)
+    {
+      const int64_t reserved0 = tl_state.reserved;
+      const uint64_t s0 = memctx_server_work_mem ();
+      const int64_t share0 = thread_share ();
+
+      memoize::storage *s = (memoize::storage *) malloc (sizeof (memoize::storage));
+      REQUIRE (s != nullptr);
+      s = new (s) memoize::storage (entry_p (), (size_t) 2 * 1024 * 1024, 1, 1, &val_list, false);
+      std::vector<DB_VALUE *> keys { &key_src };
+      s->init (keys);
+      /* a grant smaller than what the storage will hold, so that the charge is what the storage reports and not the
+       * ceiling: as new_memoize_storage () takes it, the storage's limit aside */
+      const uint64_t ceiling = 64 * 1024;
+      REQUIRE (memctx_grant_acquire (entry_p (), &s->mem_grant, ceiling, 0) == ceiling);
+      MEMCTX *ctx = nullptr;
+      if (with_ctx)
+	{
+	  s->attach_context (entry_p (), &exec);
+	  ctx = child_of (&exec, "memoize");
+	  REQUIRE (ctx != nullptr);
+	}
+      s->account_memory (entry_p ());
+      XASL_NODE node;
+      zero_node (&node);
+      node.memoize_storage = s;
+
+      const int N = 500;
+      for (int k = 0; k < N; k++)
+	{
+	  db_make_int (&key_src, k);
+	  (void) s->begin_key ();
+	  REQUIRE (s->put () == memoize::result_code::SUCCESS);
+	  s->account_memory (entry_p ());
+	}
+      const size_t size = s->get_current_size ();
+      REQUIRE (size > (size_t) N * 1024);
+      const MEMCTX_GRANT &g = s->mem_grant;
+      CHECK (tl_state.reserved - reserved0 == charge_of (g));
+      if (with_ctx)
+	{
+	  const size_t blocks = memctx_mem_allocated (ctx, false);
+	  /* the keys, the values and the 1 KiB copies are the context's */
+	  const size_t in_ctx = (size_t) N * (sizeof (memoize::key) + sizeof (memoize::value) + 1024);
+
+	  REQUIRE (blocks >= (size_t) N * 1024);
+	  CHECK (g.in_context == blocks);
+	  CHECK ((size_t) g.reserved <= size - in_ctx);	/* at most what lies outside the context (copies of 1,023+1) */
+	  CHECK ((size_t) g.reserved >= size - in_ctx - (size_t) N * 16);
+	  CHECK ((size_t) g.reserved < size / 4);	/* before the fix: the whole size, on top of the blocks */
+	  CHECK (charge_of (g) == g.reserved);
+	  /* S moved by the blocks and what lies outside them, once: not by the blocks plus the whole size */
+	  CHECK ((int64_t) memctx_server_work_mem () - (int64_t) s0 == thread_share () - share0);
+	  CHECK (thread_share () - share0 <= (int64_t) (blocks + (size - in_ctx)));
+	}
+      else
+	{
+	  CHECK (g.in_context == 0);
+	  CHECK ((size_t) g.reserved == size);	/* nothing of it is a context's: all reserved, as before */
+	  CHECK ((int64_t) memctx_server_work_mem () - (int64_t) s0 == (int64_t) size);
+	}
+
+      clear_memoize_storage (entry_p (), &node);
+      CHECK (tl_state.reserved == reserved0);
+    }
+
+  memctx_delete (&exec);
+  tl_state.query = nullptr;
+  CHECK (tl_state.live_contexts == live);
+  CHECK (g_check_failed == 0);
+  memctx_thread_trim (&tl_state);
+}
+
+/* a cache keyed by one INTEGER slot, whose subquery's result is a VARCHAR of 1 KiB */
+struct sq_fixture
+{
+  XASL_NODE node;
+  SQ_KEY key_struct;
+  DB_VALUE key_slot;
+  DB_VALUE *key_slots[1];
+  DB_VALUE result;
+  REGU_VARIABLE regu;
+  SQ_CACHE *c;
+  char text[1024];
+
+  sq_fixture ()
+  {
+    c = make_sq_node (&node, &key_struct);
+    db_make_int (&key_slot, 0);
+    key_slots[0] = &key_slot;
+    key_struct.n_elements = 1;
+    key_struct.dbv_array = key_slots;
+    memset (text, 'r', sizeof (text) - 1);
+    text[sizeof (text) - 1] = '\0';
+    db_make_string (&result, text);
+    memset ((void *) &regu, 0, sizeof (regu));
+    regu.type = TYPE_CONSTANT;
+    regu.value.dbvalptr = &result;
+  }
+
+  ~sq_fixture ()
+  {
+    free (c);
+  }
+
+  /* what fetch_peek_dbval () does after the subquery ran for a key the cache has not */
+  bool put (int k)
+  {
+    db_make_int (&key_slot, k);
+    SQ_KEY *key = sq_make_key (entry_p (), &node);
+    REQUIRE (key != nullptr);
+    if (sq_put (entry_p (), key, &node, &regu) != NO_ERROR)
+      {
+	sq_free_key (entry_p (), key);
+	return false;
+      }
+    return true;
+  }
+};
+
+TEST_CASE ("C3 a subquery cache with entries under an execution context", "[contract]")
+{
+  backend ();
+  const int live = tl_state.live_contexts;
+  const uint64_t refused = memctx_foreign_free_count ();
+  const int64_t reserved0 = tl_state.reserved;
+  MEMCTX exec;
+  REQUIRE (memctx_init_lazy (&exec, "qexec_execute_query", MEMCTX_GENERAL, nullptr) == NO_ERROR);
+  tl_state.query = &exec;
+  /* the request context the thread allocates from between the cache's windows */
+  MEMCTX *req = memctx_create (nullptr, "request", MEMCTX_GENERAL, nullptr);
+  REQUIRE (req != nullptr);
+  tl_state.current = req;
+  const size_t req_blocks = memctx_mem_allocated (req, false);
+
+  sq_fixture f;
+  REQUIRE (sq_cache_initialize (entry_p (), &f.node) == NO_ERROR);
+  MEMCTX *ctx = f.c->memctx_link.ctx;
+  REQUIRE (ctx != nullptr);
+  REQUIRE (f.c->mem_grant.held);
+  const UINT64 empty_size = f.c->size;
+  /* nothing in the context yet but its first block: the table is reserved, the block told */
+  CHECK (f.c->mem_grant.in_context == memctx_mem_allocated (ctx, false));
+  CHECK ((UINT64) f.c->mem_grant.reserved == empty_size);
+
+  /* C3-a: the windows switch the cache's context in and back; the key is the cache's context's */
+  db_make_int (&f.key_slot, 1);
+  SQ_KEY *key = sq_make_key (entry_p (), &f.node);
+  REQUIRE (key != nullptr);
+  CHECK (tl_state.current == req);
+  REQUIRE (memctx_owns_ptr (key));
+  CHECK (memctx_block_of (key)->owner == ctx);
+  REQUIRE (sq_put (entry_p (), key, &f.node, &f.regu) == NO_ERROR);
+  CHECK (tl_state.current == req);
+  CHECK (memctx_mem_allocated (req, false) == req_blocks);	/* nothing of the cache's went to the request context */
+
+  /* C3-c: the reservation is the table's share, the context's blocks are told */
+  const int N = 300;
+  for (int k = 2; k <= N; k++)
+    {
+      REQUIRE (f.put (k));
+    }
+  CHECK (mht_count (f.c->ht) == (unsigned int) N);
+  const size_t blocks = memctx_mem_allocated (ctx, false);
+  REQUIRE (blocks >= (size_t) N * 1024);
+  CHECK (f.c->mem_grant.in_context == blocks);
+  CHECK (f.c->memctx_link.in_ctx == f.c->size - empty_size - (UINT64) N * sizeof (HENTRY));
+  CHECK ((UINT64) f.c->mem_grant.reserved == empty_size + (UINT64) N * sizeof (HENTRY));
+  CHECK ((UINT64) f.c->mem_grant.reserved < f.c->size / 2);	/* before the fix: the whole size */
+  CHECK (tl_state.reserved - reserved0 == charge_of (f.c->mem_grant));
+
+  /* a second put of a key the cache has: refused, the key is the caller's to free, nothing counted */
+  const UINT64 size_before = f.c->size;
+  CHECK_FALSE (f.put (N));
+  CHECK (f.c->size == size_before);
+  CHECK (tl_state.current == req);
+
+  /* C3-b: the execution context goes first -- the callback empties the table while the entries' memory is there */
+  memctx_grant_release (entry_p (), &f.c->mem_grant);
+  CHECK (tl_state.reserved == reserved0);
+  memctx_delete (&exec);
+  tl_state.query = nullptr;
+  CHECK (f.c->memctx_link.ctx == nullptr);
+  CHECK (mht_count (f.c->ht) == 0);
+  CHECK (memctx_foreign_free_count () == refused);
+  CHECK (g_check_failed == 0);
+  /* ... and the destroy after frees nothing a second time */
+  sq_cache_destroy (entry_p (), f.c);
+  CHECK (f.c->ht == nullptr);
+  CHECK (f.c->memctx_link.in_ctx == 0);
+  CHECK (memctx_foreign_free_count () == refused);
+  CHECK (g_check_failed == 0);
+
+  tl_state.current = nullptr;
+  memctx_delete (req);
+  CHECK (tl_state.live_contexts == live);
+  memctx_thread_trim (&tl_state);
+}
+
+/* memctx_server_work_mem_limit () is faked at 64 GiB: a grant of 0 comes from a budget that is used up */
+TEST_CASE ("C4 a cache granted nothing makes no context and holds nothing", "[contract]")
+{
+  backend ();
+  const int live = tl_state.live_contexts;
+  const int64_t reserved0 = tl_state.reserved;
+  MEMCTX exec;
+  REQUIRE (memctx_init_lazy (&exec, "qexec_execute_query", MEMCTX_GENERAL, nullptr) == NO_ERROR);
+  tl_state.query = &exec;
+  MEMCTX_BUDGET budget;
+  memctx_budget_begin (&tl_state, &budget, 1024 * 1024);
+  MEMCTX_GRANT hog = { };
+  REQUIRE (memctx_grant_acquire (entry_p (), &hog, 1024 * 1024, 0) == 1024 * 1024);
+  const uint64_t s0 = memctx_server_work_mem ();
+
+  sq_fixture f;
+  REQUIRE (sq_cache_initialize (entry_p (), &f.node) == NO_ERROR);
+  /* turned off from its start: a table and enabled false is what the callers read as "do not ask the cache" */
+  CHECK (f.c->ht != nullptr);
+  CHECK_FALSE (f.c->enabled);
+  CHECK (f.c->size_max == 0);
+  CHECK (f.c->memctx_link.ctx == nullptr);
+  CHECK (tl_state.live_contexts == live);	/* not even the execution context (lazy) was made for it */
+  CHECK_FALSE (f.c->mem_grant.held);
+  CHECK (budget.granted == 1024 * 1024);
+  CHECK (memctx_server_work_mem () == s0);
+  /* the first row's put is refused, as a full cache refuses one */
+  CHECK_FALSE (f.put (1));
+  CHECK_FALSE (f.c->enabled);
+  CHECK (mht_count (f.c->ht) == 0);
+  sq_cache_destroy (entry_p (), f.c);
+  CHECK (f.c->ht == nullptr);
+
+  memctx_grant_release (entry_p (), &hog);
+  memctx_budget_end (&tl_state, &budget);
+  CHECK (tl_state.reserved == reserved0);
+  memctx_delete (&exec);
+  tl_state.query = nullptr;
+  CHECK (tl_state.live_contexts == live);
+  CHECK (g_check_failed == 0);
+  memctx_thread_trim (&tl_state);
+}
+
+TEST_CASE ("C5 a cache with no context of its own counts its entries once", "[contract]")
+{
+  backend ();
+  const int live = tl_state.live_contexts;
+  const uint64_t refused = memctx_foreign_free_count ();
+  const int64_t reserved0 = tl_state.reserved;
+  /* a parallel worker: no execution, a request context */
+  REQUIRE (tl_state.query == nullptr);
+  MEMCTX *req = memctx_create (nullptr, "request", MEMCTX_GENERAL, nullptr);
+  REQUIRE (req != nullptr);
+  tl_state.current = req;
+
+  {
+    sq_fixture f;
+    REQUIRE (sq_cache_initialize (entry_p (), &f.node) == NO_ERROR);
+    CHECK (f.c->memctx_link.ctx == nullptr);
+    const UINT64 empty_size = f.c->size;
+    const int N = 200;
+    for (int k = 1; k <= N; k++)
+      {
+	REQUIRE (f.put (k));
+      }
+    CHECK (memctx_mem_allocated (req, false) >= (size_t) N * 1024);	/* the entries are the request context's */
+    const UINT64 in_ctx = f.c->size - empty_size - (UINT64) N * sizeof (HENTRY);
+    CHECK (f.c->memctx_link.in_ctx == in_ctx);
+    CHECK (f.c->mem_grant.in_context == in_ctx);
+    CHECK ((UINT64) f.c->mem_grant.reserved == f.c->size - in_ctx);
+    CHECK (tl_state.reserved - reserved0 == charge_of (f.c->mem_grant));
+    /* within its grant the cache and its entries are the grant's ceiling in S, with the entries' blocks: once */
+    CHECK (charge_of (f.c->mem_grant) == (int64_t) (f.c->mem_grant.bytes - in_ctx));
+    sq_cache_destroy (entry_p (), f.c);
+    CHECK (tl_state.reserved == reserved0);
+    CHECK (memctx_foreign_free_count () == refused);
+  }
+
+#if defined (NDEBUG)
+  {
+    /* against the contract (a debug build stops at the assert): a cache whose context is this thread's, used from
+     * another thread -- that thread must not write this thread's current, and its key takes its own memory */
+    MEMCTX exec;
+    REQUIRE (memctx_init_lazy (&exec, "qexec_execute_query", MEMCTX_GENERAL, nullptr) == NO_ERROR);
+    tl_state.query = &exec;
+    sq_fixture f;
+    REQUIRE (sq_cache_initialize (entry_p (), &f.node) == NO_ERROR);
+    MEMCTX *ctx = f.c->memctx_link.ctx;
+    REQUIRE (ctx != nullptr);
+    const size_t blocks = memctx_mem_allocated (ctx, false);
+    MEMCTX *marker = req;
+    REQUIRE (tl_state.current == marker);
+    bool foreign_key_outside = false;
+    std::thread other ([&] ()
+    {
+      SQ_KEY *key = sq_make_key (entry_p (), &f.node);
+
+      foreign_key_outside = (key != nullptr && !memctx_owns_ptr (key));
+      if (key != nullptr)
+	{
+	  sq_free_key (entry_p (), key);
+	}
+    });
+    other.join ();
+    CHECK (foreign_key_outside);
+    CHECK (tl_state.current == marker);
+    CHECK (memctx_mem_allocated (ctx, false) == blocks);
+    sq_cache_destroy (entry_p (), f.c);
+    memctx_delete (&exec);
+    tl_state.query = nullptr;
+  }
+#endif /* NDEBUG */
+
+  tl_state.current = nullptr;
+  memctx_delete (req);
+  CHECK (tl_state.live_contexts == live);
+  CHECK (g_check_failed == 0);
+  memctx_thread_trim (&tl_state);
 }
 
 #if defined (NDEBUG)
