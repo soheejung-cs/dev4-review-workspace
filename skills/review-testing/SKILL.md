@@ -58,7 +58,7 @@ description: 리뷰 검증 규율 — 이 PR 에 무엇을 돌릴지(CTP sql/med
 
 ## 3. 측정 계약 (어기면 수치 무효)
 정본(상세·근거)은 `claude-workspace` 메모리 `claude-workspace/skills/cubrid-server/측정-규칙.md`·`howto/벤치마크-실행.md`(비공개) — 아래는 리뷰에 필요한 요약이고, 어긋나면 정본이 이긴다.
-1. `~/bin/host_idle_guard.sh --wait 180` — 세 컨테이너가 한 물리 호스트·같은 `taskset -c 0-15` 를 쓴다. A/B 는 **팔마다** 게이트.
+1. `~/bin/host_idle_guard.sh --wait 180` — 세 컨테이너가 한 물리 호스트·같은 `taskset -c 0-15` 를 쓴다. A/B 는 **팔마다** 게이트 — `perf stat` 명령 수 판정도 예외가 아니다(#050).
 2. 통계는 `UPDATE STATISTICS ON t WITH FULLSCAN, 300 BUCKETS` 표준 → **서버 재기동**(XASL 캐시가 옛 플랜을 쓴다).
 3. run 반복 median + MAD, 질의별 부호 분포 확인, 쏠리면 **순서 반전**. 1회 측정으로 판정하지 않는다.
 4. 계약 트랙을 섞지 않는다(구 16G min-of-2 vs SSOT r1 8192M median-of-3). 한 변경 = 한 메커니즘 = 한 측정 — 메커니즘이 둘이면 갈라서 잰다.
@@ -81,3 +81,22 @@ description: 리뷰 검증 규율 — 이 PR 에 무엇을 돌릴지(CTP sql/med
 - 동시성 시험: `tools/concurrency-cubrid/`(README) — `Hermitage.java`(격리 의미의 회귀망·정답표, 2026-11-27 .51 debug 126회 전부 매뉴얼대로)와 `ParallelInject.java`(병렬 워커 안 오류·취소 — 직렬과 같은 오류 코드인지, 취소 뒤 같은 연결의 답이 기준과 같은지, 롤백만 하는 동시 쓰기 아래). 둘 다 결함 탐색기가 아니라 회귀망이다 — 생성 SQL 로 넓히는 격리 오라클은 설계 중(비공개 `projects/동시성시험-20261127/설계문서-격리오라클.md`).
 - 실패 케이스가 이 PR 과 관련 있는지: `~/dev/docs/dev4-tc-workspace/tools/tc_relevance.py --pr <n> --failed <케이스 경로…>` (`dev4-tc-workspace/tests/shell-tc-index/index.json` 기반, 높음/낮음 + 이유).
 - 규칙 근거: `rules/성능-리뷰-규칙.md` §6(PR 의 측정·플랜 증거를 판정하는 문장).
+
+## 자가진화 체크리스트 (등록부 요약 — 원문 references/자가진화-규칙.md)
+본문에 이미 있는 것: 버퍼 최소+동시 페이지 축 #079(§1 표) · 팔마다 호스트 게이트 #050(§3).
+- 기준 빌드가 필요하면 → 다른 브랜치·이름만 develop 인 설치본 말고 PR merge-base 를 빌드, `bin`·BUILD_REV 를 먼저 본다 (#027)
+- PR 빌드를 만들 수 없으면 → PR 파일이 merge-base 와 같은 캐시를 base 대용으로 SA, PR 쪽은 unitseam, 보고서 §0 에 나눠 적기 (#195)
+- 두 빌드 결과를 비교하면 → 한 DB 를 두 빌드로 읽거나 같은 스크립트로 새로 만든 DB 둘로 (#026)
+- 로컬 NOK 를 "환경 탓" 으로 두려면 → 케이스 diff 줄에서 그 PR 이 만든 토큰을 찾아 0 건일 때만 (#031)
+- 앞 측정과 PR÷develop 비를 견주면 → develop 값부터 질의별로 앞 측정과 대조해 develop 이 움직인 질의를 따로 표시 (#046)
+- 특정 실행 경로를 A/B 로 재려면 → 측정 전 debug 에서 그 함수에 `dprintf` 로 질의마다 통과 수를 세고 0 인 질의는 고친다 (#132)
+- DML 을 csql 로 반복 측정하며 rollback 하면 → `--no-auto-commit`, rollback 뒤 행 수 확인 (#051)
+- release 빌드 gdb 로 분기 횟수를 세면 → 줄 중단점 말고 함수 중단점 + `$_caller_is (…)`, 합계를 행 수 × 열 수로 맞춘다 (#053)
+- MVCC 재평가 경로를 동시성으로 재현하면 → 선택 단계가 행을 잠그는지 먼저 보고, 그 함수 도달을 gdb 로 확인한 뒤에 쓴다 (#054)
+- 레코드 상태(INSID·DELID 등)로 갈리는 경로면 → SA 만으로 쓰지 말고 서버 모드 미커밋 INSERT·DELETE 로 만들어 지난 횟수 > 0 확인 (#072)
+- 재계획·플랜 캐시를 확인하면 → 서버 모드 `show trace` 의 `Query Plan:` 유무, 문장마다 별칭으로 캐시 키를 가른다 (#056)
+- 재배치·overflow 를 노리는 데이터면 → `repeat()` 말고 SHA-512 hex 로 키우고 `SHOW SLOTTED PAGE SLOTS` 로 슬롯 수 확인 (#076)
+- 동시 부하에서 위반이 나오면 → 드라이버 SQL 파일·세션 격리·고아 프로세스를 먼저 보고, 다시 재현될 때만 결함 (#077)
+- SQL 로 안 보이는 서버 자원 누수를 고치면 → debug 서버의 요청 끝 자원 추적기가 잡는 꼴로 develop NOK·수정 OK sql TC 를 만든다 (#064)
+- 병렬 정렬 병합을 지나야 하는 TC 면 → 파생 표·LIMIT 으로 감싸지 말고 `INSERT … SELECT /*+ PARALLEL */ … ORDER BY` + COUNT·SUM (#121)
+- 스캔 방식 허용 조건을 좁혀 고치면 → 그 방식·힌트를 쓰는 기존 TC 전부를 두 빌드에서 `;plan` 과 함께 돌려 플랜까지 diff (#192)
