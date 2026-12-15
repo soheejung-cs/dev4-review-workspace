@@ -124,13 +124,13 @@ TEST_CASE ("R1 the threshold splits a window's requests between the context and 
   CHECK (owner_of (small) == g);
   CHECK (memctx_owns_ptr (at));
   CHECK (owner_of (at) == g);
-  /* 1 MiB and its headers are past the largest block: a segment of its own */
-  CHECK ((memctx_ptr_page (at) & MEMCTX_PAGE_ORDER_MASK) == MEMCTX_ORDER_DEDICATED);
+  /* 1 MiB: the largest block, all of it the value's (no header in the block) */
+  CHECK ((memctx_ptr_page (at) & MEMCTX_PAGE_ORDER_MASK) == MEMCTX_MAX_ORDER);
   /* refused by the context: the private heap's, nothing taken from the context */
   CHECK_FALSE (memctx_owns_ptr (above));
   CHECK_FALSE (memctx_owns_ptr (huge));
-  /* small fits the context's self-hosted first block; at takes just the pages it needs: 1 MiB and one for its headers */
-  CHECK (memctx_mem_allocated (g, false) == held + BYPASS + MEMCTX_PAGE_SIZE);
+  /* small fits the context's self-hosted first block; at takes a block of just its size */
+  CHECK (memctx_mem_allocated (g, false) == held + BYPASS);
 #if !defined (NDEBUG)
   CHECK (memctx_debug_bypass_count () == bypassed + 2);
 #else
@@ -186,7 +186,7 @@ TEST_CASE ("R2 realloc keeps a value in its context up to the threshold, moves i
   CHECK_FALSE (memctx_owns_ptr (y));
   CHECK (filled (y, 0x55, BYPASS));
   CHECK (owner_of (x) == nullptr);
-  CHECK (memctx_mem_allocated (g, false) == with_x - (BYPASS + MEMCTX_PAGE_SIZE));
+  CHECK (memctx_mem_allocated (g, false) == with_x - BYPASS);
   /* the heap value grows and shrinks on the heap, the window open or not */
   memset (y + BYPASS, 0x66, 4096);
   char *z = (char *) db_private_realloc (NULL, y, (size_t) 6 << 20);

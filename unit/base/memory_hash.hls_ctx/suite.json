@@ -13,7 +13,8 @@
   "src/base/memory_hash.c"
  ],
  "requires": [
-  "memctx_alloc_large"
+  "memctx_alloc_large",
+  "memctx_large_alloc"
  ],
  "watch": [
   "src/base/memory_hash.c",
@@ -30,7 +31,8 @@
   "verified": [
    "c277b9236(최종 HEAD) release·debug H1·H2 2/2 PASS",
    "2be5fa08f release·debug H1·H2 2/2 PASS",
-   "mut_destroy_no_stale_check(debug): H2 FAIL"
+   "mut_destroy_no_stale_check(debug): H2 FAIL",
+   "c6d0c8e3a(CBRD-28848-pool, 큰 청크를 malloc 대신 세그먼트 블록으로): release PASS — H1 의 슬롯 배열·임계 초과 엔트리는 이제 백엔드 주소(memctx_owns_ptr, GENERAL 세그먼트)다. aef53005c 이하에는 적용되지 않는다(requires memctx_large_alloc)"
   ]
  }
 }

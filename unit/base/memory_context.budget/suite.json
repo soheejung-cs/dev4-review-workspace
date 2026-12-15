@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 2단계 작업 메모리 — 그랜트 식(S ≤ L/2 이면 상한 그대로, L/2~L 선형 1/16 까지, L 이상 하한, 질의 예산 잔여, 하한·상한 경계, 무작위 20만 건 단조성), 그랜트·예약·예산(쥔 것 없으면 무동작, 재시작은 옛 것 먼저, 예산 합·shrink·중첩 잔여, 1MiB 배치·trim, 모든 출구에서 한 번만 해제, 낡은 예산 포인터 불일치, 압박 때 다음 그랜트 축소, 다른 스레드의 해제도 합 보존 I1), 큰 청크(16B 정렬·범위 밖·컨텍스트/스레드/서버 집계, calloc 0, 주인 없는 청크, reset 은 콜백 뒤 해제·느린 reset, delete 해제, debug 이중 해제·청크 아님·다른 스레드) + 리뷰 대응 12-15(ab1291e0b): B3 그랜트는 받는 순간 서버 카운터에(예약은 그 안에서 세고 넘는 몫만 더함), B9 함께 시작한 연산자가 모두 상한을 받지 못함(한 스레드 32개·8스레드 동시, 합 ≤ L + 상한 하나), B10 이중 집계 없음(reserve·shrink·in_context·release 가 max(bytes − in_context, reserved) 로), B11 스레드가 쥔 런(유지·대기)이 S 에 포함 + 리뷰 대응 12-15(87208a933): B12 병렬 워커가 실행의 예산에 든다(memctx_budget_join/leave — 8스레드×4 그랜트가 예산 잔여에서 CAS 로 받아 합 ≤ Q + 하한×(하한으로 떨어진 수), 워커가 놓으면 예산에서 빠짐, 예산 없는 스레드는 전과 같음, 밀어 넣은 스레드에서 도는 작업은 그 스레드의 예산을 되돌려 놓음)",
+ "name": "CBRD-28848 2단계 작업 메모리 — 그랜트 식(S ≤ L/2 이면 상한 그대로, L/2~L 선형 1/16 까지, L 이상 하한, 질의 예산 잔여, 하한·상한 경계, 무작위 20만 건 단조성), 그랜트·예약·예산(쥔 것 없으면 무동작, 재시작은 옛 것 먼저, 예산 합·shrink·중첩 잔여, 1MiB 배치·trim, 모든 출구에서 한 번만 해제, 낡은 예산 포인터 불일치, 압박 때 다음 그랜트 축소, 다른 스레드의 해제도 합 보존 I1), 큰 청크(16B 정렬·범위 밖·컨텍스트/스레드/서버 집계, calloc 0, 주인 없는 청크, reset 은 콜백 뒤 해제·느린 reset, delete 해제, debug 이중 해제·청크 아님·다른 스레드) + 리뷰 대응 12-15(ab1291e0b): B3 그랜트는 받는 순간 서버 카운터에(예약은 그 안에서 세고 넘는 몫만 더함), B9 함께 시작한 연산자가 모두 상한을 받지 못함(한 스레드 32개·8스레드 동시, 합 ≤ L + 상한 하나), B10 이중 집계 없음(reserve·shrink·in_context·release 가 max(bytes − in_context, reserved) 로), B11 스레드가 쥔 런(유지·대기)이 S 에 포함 + 리뷰 대응 12-15(87208a933): B12 병렬 워커가 실행의 예산에 든다(memctx_budget_join/leave — 8스레드×4 그랜트가 예산 잔여에서 CAS 로 받아 합 ≤ Q + 하한×(하한으로 떨어진 수), 워커가 놓으면 예산에서 빠짐, 예산 없는 스레드는 전과 같음, 밀어 넣은 스레드에서 도는 작업은 그 스레드의 예산을 되돌려 놓음) · [2단계 2026-12-16] L1~L4 큰 청크는 malloc 이 아니라 백엔드 블록(100 B → 16 KiB, 64 KiB → 64 KiB, 3 MiB → 3 MiB 전용 세그먼트), calloc_large 는 시스템에서 갓 온 페이지를 건드리지 않고(mincore 0) 쓰던 블록만 지움, 컨텍스트 없는 청크는 없어짐",
  "file": "src/base/memory_context.c",
  "mode": "server",
  "seams": [
@@ -16,7 +16,8 @@
   "memctx_alloc_large",
   "memctx_budget_begin",
   "memctx_grant_in_context",
-  "memctx_grant_charge"
+  "memctx_grant_charge",
+  "memctx_large_alloc"
  ],
  "watch": [
   "src/base/memory_context.h",
@@ -41,11 +42,14 @@
    "1단계 suite 회귀 없음: memory_context.api 19/19·row_coalesce 2/2·row_realloc 4/4·route 3/3 (2be5fa08f release)",
    "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release 19/19·debug 21/21 PASS. 변이(release): mut_grant_not_counted(받을 때 카운터에 올리지 않음) → B1·B3·B4·B6·B7·B9·B10·B11 FAIL, mut_cached_not_in_s(S 에서 cached 뺌) → B11 FAIL",
    "87208a933 release 20/20 · debug 22/22 PASS (B12 포함)",
-   "변이 mut_budget_no_cas(예산 granted 를 CAS 없이 더함, release) 3회: B12 PASS — 읽기와 더하기 사이 창이 좁아 단위로는 못 잡는다. 그 성질은 TLA+ memctx_budget 의 Start 한 걸음(= CAS)과 QueryCapWithWorkers 가 본다"
+   "변이 mut_budget_no_cas(예산 granted 를 CAS 없이 더함, release) 3회: B12 PASS — 읽기와 더하기 사이 창이 좁아 단위로는 못 잡는다. 그 성질은 TLA+ memctx_budget 의 Start 한 걸음(= CAS)과 QueryCapWithWorkers 가 본다",
+   "c6d0c8e3a(CBRD-28848-pool: 은퇴 2a26dfa52 · 반환 데몬 a51186ead · 큰 청크 17916abad · 헤더 자리 주소 거절 c6d0c8e3a): release 20/20 · debug 22/22 PASS; + 변이(release) mut_calloc_always_clears → L2 FAIL(갓 온 페이지가 상주), mut_calloc_never_clears → L2 FAIL(쓰던 블록이 안 지워짐)"
   ]
  },
  "mutations": {
   "mut_grant_not_counted.diff": "그랜트를 받을 때 서버 카운터·스레드 합에 올리지 않기(PR head 09b45889b 의 동작) — B3·B9·B10 등 FAIL 기대",
-  "mut_cached_not_in_s.diff": "memctx_server_work_mem () 이 스레드 캐시(유지·대기 런)를 빼고 셈 — B11 FAIL 기대"
+  "mut_cached_not_in_s.diff": "memctx_server_work_mem () 이 스레드 캐시(유지·대기 런)를 빼고 셈 — B11 FAIL 기대",
+  "mut_calloc_always_clears.diff": "[17916abad 기준] calloc_large 가 항상 memset — L2 FAIL 기대",
+  "mut_calloc_never_clears.diff": "[17916abad 기준] calloc_large 가 memset 안 함 — L2 FAIL 기대"
  }
 }

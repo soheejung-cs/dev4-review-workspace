@@ -84,9 +84,12 @@ TEST_CASE ("H1 the table on a row context under the execution's", "[contract]")
   CHECK (ht->memctx->parent == &exec);
   CHECK (ht->heap_id == 0);
   CHECK (tl_state.live_contexts == live0 + 1);
-  /* the slot array: a zeroed large chunk of the table's context, outside the range */
-  CHECK (!memctx_owns_ptr (ht->table));
-  CHECK (ht->memctx->large_head != nullptr);
+  /* the slot array: a zeroed large chunk of the table's context -- a block of the backend's own (no malloc), from a
+   * GENERAL segment though the context is a ROW one, the array at the block's first byte */
+  CHECK (memctx_owns_ptr (ht->table));
+  CHECK (!memctx_is_row_ptr (ht->table));
+  CHECK (((uintptr_t) ht->table % MEMCTX_PAGE_SIZE) == 0);
+  CHECK (ht->memctx->large_blocks != nullptr);
   size_t nonempty = 0;
   for (unsigned int i = 0; i < ht->size; i++)
     {
@@ -108,7 +111,8 @@ TEST_CASE ("H1 the table on a row context under the execution's", "[contract]")
     }
   MHT_HLS_ENTRY *big = entry (ht, 2 * MIB, 0x77);
   REQUIRE (big != nullptr);
-  CHECK (!memctx_owns_ptr (big));
+  CHECK (memctx_owns_ptr (big));	/* a dedicated segment of the backend's, not malloc's */
+  CHECK (!memctx_is_row_ptr (big));
   REQUIRE (mht_put_hls (ht, &keys[0], big) != nullptr);
 
   MHT_HLS_ENTRY *last = nullptr, *e = mht_get_hls (ht, &keys[0], &last);

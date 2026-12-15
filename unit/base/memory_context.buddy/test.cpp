@@ -9,18 +9,23 @@
  *   B2  [contract] 20,000 random gets and puts of every order keep the pool's invariants (blocks tile every unit, no
  *       two free buddies, lists and counters agree) and no two held blocks overlap; all put back, every unit is one
  *       free block
- *   B3  [contract] segments grow 1, 2, 4 .. 64, 64 MiB; a ROW segment is never unmapped (its pages still go back)
- *   B4  [contract] a GENERAL segment left with nothing held goes back to the system at the trim, but one; an address
- *       in a segment that went back is nobody's (the page map says so); its units are reused by the next segment
+ *   B3  [contract] segments grow 1, 2, 4 .. 64, 64 MiB; a ROW segment left with nothing held is retired like a
+ *       GENERAL one (its addresses still say ROW, a late free of a row value there does nothing and reads nothing);
+ *       growing again maps the retired segments again, size by size, and no fresh address
+ *   B4  [contract] a GENERAL segment left with nothing held is retired at the trim, but the smallest: its memory goes
+ *       back (nothing can be read there), its addresses stay the backend's -- a late free of one is refused and
+ *       counted, never somebody else's to free -- and its units stay; the next segment of its size is the retired
+ *       one mapped again, zero pages
  *   B5  [contract] a request above 1 MiB takes a segment of its own of just the pages it needs: the page map covers
- *       it to its last page and not one further; released it waits for a request of its size; the trim unmaps it
+ *       it to its last page and not one further; released it waits for a request of its size; the trim retires it,
+ *       and a request of just as many pages maps it again
  *   B6  [contract] what an address is, told from the page map without reading it: not the backend's (NULL, stack,
  *       malloc, above 48 bits), the first page of a held block, an inner page, a free page, a page given back
  *   B7  [contract] (PR#9229 review, r4924474585 / r4924474575) a late free reads nothing of the address: the pages
  *       are made unreadable (PROT_NONE) before each free -- of a chunk whose block lies in the thread's cache, went
  *       back to the pool, was merged into a larger block that somebody took, is held by another thread's context, or
- *       whose segment went back to the system -- and each is refused and counted without a fault; a late free of a
- *       row value does nothing and counts nothing
+ *       whose segment was retired -- and each is refused and counted without a fault; a late free of a row value
+ *       does nothing and counts nothing
  *   B8  [contract] a thread keeps at most memctx_thread_cache_size bytes of released blocks; past it the largest go
  *       to the pool at once, down to half
  *   B9  [contract] a context's blocks: 8 KiB first, each next one twice the last, 1 MiB at most; a request that needs
@@ -35,6 +40,23 @@
  *       by the next free of a chunk of that block, forgotten the moment the thread lets the block go (a reset, a
  *       delete, a large chunk's free) -- a late free of an address in it is then refused by the tables like any other;
  *       the shortcut to a ROW segment needs no forgetting
+ *   B14 [contract] the backend keeps the addresses of at most MEMCTX_RETIRED_DEDICATED_MAX retired dedicated GENERAL
+ *       segments: past that the one retired first goes back to the system for good (its units are reused, a late
+ *       free of its address is no longer the backend's to refuse -- the limit the contract states); ROW ones all stay
+ *   B15 [contract] the purge task's period (memctx_pool_purge_period (), called as the daemon calls it): what the pool
+ *       kept free and resident for the whole period goes back and no more -- nothing in the period memory came back
+ *       in, nothing while the pool's memory comes and goes, the part a period did not need, all of it after a period
+ *       nothing was needed in (the emptied segments retire in the same call), a block larger than the period's
+ *       least stays; from the segment at the highest address down; a free dedicated segment the same; the server's
+ *       count of memory kept outside contexts follows
+ *   B17 [defect] a late free of a large chunk whose block the thread took again for small chunks: the address is the
+ *       block's first, and what lies before it is another block's memory (or none) -- it is refused without being
+ *       read as a chunk header.  (Found in self review of 17916abad: the chunk header was read 8 bytes before the
+ *       block; with bytes there that pass for a header of the context's epoch the stale address went onto a free
+ *       list.)
+ *   B16 [contract] where the purge task runs a thread gives nothing back at the end of its query; where it does not
+ *       (SA, before the daemons start) the thread trims the pool to its allowance as before; the task is due at its
+ *       interval, never within a second of its last period whoever asks, and never with the interval 0
  *
  * Real code: memory_context.c (unit under test) -- mmap/munmap/madvise are the system's.  Faked:
  * memctx_get_thread_state () (a thread_local state), memctx_check_failed () (counts), memctx_debug_log_bypass () and
@@ -45,6 +67,7 @@
 #include "memory_context.h"
 #include "error_code.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -55,6 +78,7 @@
 #include <vector>
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 /* ---- fakes ---- */
 static thread_local MEMCTX_THREAD tl_state;
@@ -88,7 +112,12 @@ int memctx_hook_list_count (int kind, int list, int order);
 void memctx_hook_set_cache_cap (size_t cap);
 INT64 memctx_hook_server_in_use_raw (void);
 INT64 memctx_hook_server_cached_raw (void);
-int memctx_hook_retired_units (void);
+int memctx_hook_spare_units (void);
+int memctx_hook_retired_count (int kind, bool dedicated_only);
+int memctx_hook_retired_dedicated_max (void);
+void memctx_hook_set_purge_task (int on);
+void memctx_hook_server_cached_add (INT64 bytes);
+const void *memctx_hook_segment_of (const void *ptr);
 char *memctx_hook_head_addr (const MEMCTX_HEAD * head);
 const char *memctx_hook_pool_check (void);
 
@@ -146,6 +175,25 @@ static int
 order_of (const void *p)
 {
   return memctx_ptr_page (p) & MEMCTX_PAGE_ORDER_MASK;
+}
+
+/* whether a byte can be read at an address, asked of the system (a write from it into a pipe): no fault either way */
+static bool
+readable (const void *p)
+{
+  static int fds[2] = { -1, -1 };
+  char sink;
+
+  if (fds[0] < 0)
+    {
+      REQUIRE (pipe (fds) == 0);
+    }
+  if (write (fds[1], p, 1) != 1)
+    {
+      return false;
+    }
+  REQUIRE (read (fds[0], &sink, 1) == 1);
+  return true;
 }
 
 TEST_CASE ("B1 a block splits off its buddies and merges back", "[contract]")
@@ -314,14 +362,15 @@ TEST_CASE ("B2 random gets and puts keep the pool's invariants", "[contract]")
   CHECK (check () == "");
 }
 
-TEST_CASE ("B3 segments grow 1, 2, 4 .. 64, 64 MiB; a ROW segment is never unmapped", "[contract]")
+TEST_CASE ("B3 segments grow 1, 2, 4 .. 64, 64 MiB; a ROW segment retires and is mapped again like any other", "[contract]")
 {
   backend ();
   /* ROW: no segment of that kind yet, so the sizes start at 1 MiB whatever the cases before left */
   std::vector<MEMCTX_HEAD *> blocks;
+  std::vector<char *> addrs;
   std::vector<size_t> grown;
   size_t mapped = stats ().mapped_bytes;
-  const uint64_t unmaps0 = stats ().unmaps;
+  const MEMCTX_POOL_STATS s0 = stats ();
 
   while (grown.size () < 8)
     {
@@ -329,6 +378,7 @@ TEST_CASE ("B3 segments grow 1, 2, 4 .. 64, 64 MiB; a ROW segment is never unmap
       MEMCTX_HEAD *h = memctx_pool_get (MEMCTX_ROW, MEMCTX_MAX_ORDER, &resident);
       REQUIRE (h != nullptr);
       blocks.push_back (h);
+      addrs.push_back (memctx_hook_head_addr (h));
       const size_t now = stats ().mapped_bytes;
       if (now != mapped)
 	{
@@ -339,37 +389,86 @@ TEST_CASE ("B3 segments grow 1, 2, 4 .. 64, 64 MiB; a ROW segment is never unmap
   const std::vector<size_t> want = { MIB, 2 * MIB, 4 * MIB, 8 * MIB, 16 * MIB, 32 * MIB, 64 * MIB, 64 * MIB };
   CHECK (grown == want);
   CHECK (blocks.size () == 1 + 2 + 4 + 8 + 16 + 32 + 64 + 1);
-  char *first = memctx_hook_head_addr (blocks.front ());
+  char *first = addrs.front ();
   CHECK ((memctx_ptr_page (first) & MEMCTX_PAGE_ROW) != 0);
   CHECK (memctx_is_row_ptr (first + 12345));
-  first[0] = 1;
+  for (char *a:addrs)
+    {
+      a[0] = 1;
+    }
   CHECK (check () == "");
 
   memctx_pool_put (blocks.data (), 64);
   memctx_pool_put (blocks.data () + 64, (int) blocks.size () - 64);
   CHECK (check () == "");
   (void) memctx_pool_trim (0);
-  const MEMCTX_POOL_STATS s = stats ();
-  CHECK (s.mapped_bytes == mapped);	/* all of them still mapped */
-  CHECK (s.unmaps == unmaps0);
-  CHECK (s.resident_bytes == 0);	/* their pages went back */
-  /* a free page of a ROW segment still says ROW: a late free of a row value there does nothing */
-  CHECK (memctx_is_row_ptr (first + 12345));
-  CHECK (state_of (first) == MEMCTX_PAGE_RETURNED);
+  MEMCTX_POOL_STATS s = stats ();
+  /* all but the first (the smallest) are retired: their memory went back, their addresses did not */
+  CHECK (s.mapped_bytes == s0.mapped_bytes + MIB);
+  CHECK (s.retired_bytes == s0.retired_bytes + mapped - s0.mapped_bytes - MIB);
+  CHECK (s.retires == s0.retires + 7);
+  CHECK (s.unmaps == s0.unmaps);
+  CHECK (s.maps == s0.maps + 8);
+  CHECK (s.resident_bytes == 0);
+  /* every address still says ROW, retired or not; a late free of a row value there does nothing, counts nothing and
+   * reads nothing -- nothing is mapped to read */
+  const uint64_t n = memctx_foreign_free_count ();
+  int dead = 0;
+  for (char *a:addrs)
+    {
+      CHECK (memctx_is_row_ptr (a + 12345));
+      if (state_of (a) == MEMCTX_PAGE_DEAD)
+	{
+	  dead++;
+	  CHECK (!readable (a));
+	  CHECK (memctx_free_routed (&tl_state, a + 4096 + 16) == 0);
+	}
+      else
+	{
+	  CHECK (a == first);
+	  CHECK (state_of (a) == MEMCTX_PAGE_RETURNED);
+	  CHECK (readable (a));
+	}
+    }
+  CHECK (dead == (int) addrs.size () - 1);
+  CHECK (memctx_foreign_free_count () == n);
+  CHECK (check () == "");
+
+  /* the kind grows again: the retired segments are mapped again, size by size, at their addresses -- zero pages */
+  blocks.clear ();
+  while (blocks.size () < addrs.size ())
+    {
+      size_t resident;
+      MEMCTX_HEAD *h = memctx_pool_get (MEMCTX_ROW, MEMCTX_MAX_ORDER, &resident);
+      REQUIRE (h != nullptr);
+      blocks.push_back (h);
+      CHECK (state_of (memctx_hook_head_addr (h)) == MEMCTX_PAGE_HEAD);
+      CHECK (memctx_hook_head_addr (h)[0] == 0);
+    }
+  s = stats ();
+  CHECK (s.maps == s0.maps + 8);	/* no fresh address */
+  CHECK (s.revivals == s0.revivals + 7);
+  CHECK (s.mapped_bytes == mapped);
+  CHECK (s.retired_bytes == s0.retired_bytes);
+  CHECK (check () == "");
+  memctx_pool_put (blocks.data (), 64);
+  memctx_pool_put (blocks.data () + 64, (int) blocks.size () - 64);
+  (void) memctx_pool_trim (0);
+  CHECK (stats ().retired_bytes == s0.retired_bytes + mapped - s0.mapped_bytes - MIB);
   CHECK (check () == "");
 }
 
-TEST_CASE ("B4 a GENERAL segment with nothing held goes back to the system, but one", "[contract]")
+TEST_CASE ("B4 a GENERAL segment with nothing held is retired, but the smallest: its addresses stay", "[contract]")
 {
   backend ();
   (void) memctx_pool_trim (0);
   const MEMCTX_POOL_STATS s0 = stats ();
-  const int retired0 = memctx_hook_retired_units ();
+  const int spare0 = memctx_hook_spare_units ();
   std::vector<MEMCTX_HEAD *> blocks;
   std::vector<char *> addrs;
 
   /* until three more segments are mapped */
-  while (stats ().maps < s0.maps + 3)
+  while (stats ().segments < s0.segments + 3)
     {
       size_t resident;
       MEMCTX_HEAD *h = memctx_pool_get (MEMCTX_GENERAL, MEMCTX_MAX_ORDER, &resident);
@@ -379,13 +478,12 @@ TEST_CASE ("B4 a GENERAL segment with nothing held goes back to the system, but 
       addrs.back ()[0] = 7;
     }
   const MEMCTX_POOL_STATS s1 = stats ();
-  CHECK (s1.segments == s0.segments + 3);
   for (char *a:addrs)
     {
       CHECK (memctx_owns_ptr (a + 5000));
     }
 
-  /* one block still held: its segment stays, the others go */
+  /* one block still held: its segment stays, the others are retired */
   MEMCTX_HEAD *kept = blocks.back ();
   char *kept_addr = addrs.back ();
   blocks.pop_back ();
@@ -393,49 +491,75 @@ TEST_CASE ("B4 a GENERAL segment with nothing held goes back to the system, but 
     {
       memctx_pool_put (blocks.data () + i, (int) std::min<size_t> (64, blocks.size () - i));
     }
-  CHECK (stats ().unmaps == s0.unmaps);	/* a put never unmaps */
+  CHECK (stats ().retires == s0.retires);	/* a put never retires */
   (void) memctx_pool_trim (0);
   MEMCTX_POOL_STATS s2 = stats ();
-  CHECK (s2.segments >= 1);
-  CHECK (s2.unmaps > s0.unmaps);
+  CHECK (s2.segments >= 2);
+  CHECK (s2.retires > s0.retires);
+  CHECK (s2.unmaps == s0.unmaps);	/* no address went back */
+  CHECK (s2.mapped_bytes + s2.retired_bytes == s1.mapped_bytes + s1.retired_bytes);
+  CHECK (s2.retired_bytes > s1.retired_bytes);
   CHECK (memctx_owns_ptr (kept_addr));
   CHECK (kept_addr[0] == 7);
-  int gone = 0;
+  const uint64_t n = memctx_foreign_free_count ();
+  int dead = 0;
   for (char *a:addrs)
     {
-      if (!memctx_owns_ptr (a))
+      if (state_of (a) == MEMCTX_PAGE_DEAD)
 	{
-	  gone++;
-	  CHECK (memctx_unit_of (a) == nullptr);
-	  CHECK (memctx_ptr_page (a + 100000) == MEMCTX_PAGE_OUTSIDE);
+	  dead++;
+	  /* the backend's still, by the page map -- and nothing to read there */
+	  CHECK (memctx_owns_ptr (a));
+	  CHECK (memctx_unit_of (a) != nullptr);
+	  CHECK (state_of (a + 100000) == MEMCTX_PAGE_DEAD);
+	  CHECK (!readable (a));
+	  CHECK (!readable (a + 100000));
+	  /* a late free: refused and counted by the page alone, not handed on as somebody else's address */
+	  CHECK (memctx_free_routed (&tl_state, a + 4096 + 80) == 0);
+	  CHECK (!memctx_ptr_is_live (&tl_state, a + 4096 + 80));
+	  CHECK (memctx_ptr_context (&tl_state, a + 4096 + 80) == nullptr);
 	}
     }
-  CHECK (gone > 0);
-  /* the units of the segments that went wait for the next segment: none was given back */
-  CHECK (memctx_hook_retired_units () > retired0);
+  CHECK (dead > 0);
+  CHECK (memctx_foreign_free_count () == n + (uint64_t) dead);
+  /* a retired segment keeps its units: none became spare */
+  CHECK (memctx_hook_spare_units () == spare0);
   CHECK (check () == "");
 
   memctx_pool_put (&kept, 1);
   (void) memctx_pool_trim (0);
   s2 = stats ();
-  /* nothing held anywhere: one GENERAL segment is all that stays of the kind */
+  /* nothing held anywhere: the smallest GENERAL segment (1 MiB, the first) is all that stays mapped of the kind */
   CHECK (s2.mapped_bytes == s2.free_bytes);
-  const int general_units = count_order (MEMCTX_GENERAL, 8);
-  CHECK ((general_units == 1 || general_units == 2 || general_units == 4 || general_units == 8 || general_units == 16
-	  || general_units == 32 || general_units == 64));
+  CHECK (count_order (MEMCTX_GENERAL, 8) == 1);
+  CHECK (state_of (kept_addr) == MEMCTX_PAGE_DEAD);
   CHECK (check () == "");
 
-  /* the next segments take the retired units before any new one */
-  const int retired1 = memctx_hook_retired_units ();
+  /* the next segment is a retired one mapped again: no fresh address, zero pages, the same units */
   blocks.clear ();
-  while (stats ().maps < s2.maps + 1)
+  char *revived = nullptr;
+  while (stats ().segments < s2.segments + 1)
     {
       size_t resident;
       MEMCTX_HEAD *h = memctx_pool_get (MEMCTX_GENERAL, MEMCTX_MAX_ORDER, &resident);
       REQUIRE (h != nullptr);
       blocks.push_back (h);
+      revived = memctx_hook_head_addr (h);
     }
-  CHECK (memctx_hook_retired_units () < retired1);
+  const MEMCTX_POOL_STATS s3 = stats ();
+  CHECK (s3.maps == s2.maps);
+  CHECK (s3.revivals == s2.revivals + 1);
+  CHECK (s3.retired_bytes < s2.retired_bytes);
+  CHECK (std::find (addrs.begin (), addrs.end (), revived) != addrs.end ());
+  CHECK (state_of (revived) == MEMCTX_PAGE_HEAD);
+  CHECK (readable (revived));
+  CHECK (revived[0] == 0);		/* the 7 written before it was retired went with its memory */
+  CHECK (memctx_hook_spare_units () == spare0);
+  /* a late free of an address handed out before the retirement: its block is somebody's again, not the caller's */
+  const uint64_t n2 = memctx_foreign_free_count ();
+  CHECK (!memctx_free_checked (&tl_state, revived + 4096 + 80));
+  CHECK (memctx_foreign_free_count () == n2 + 1);
+  CHECK (check () == "");
   memctx_pool_put (blocks.data (), (int) blocks.size ());
   (void) memctx_pool_trim (0);
   CHECK (check () == "");
@@ -496,16 +620,53 @@ TEST_CASE ("B5 a request above 1 MiB takes a segment of its own, of just its pag
   memctx_pool_put_dedicated (other);
   char *other_addr = memctx_hook_head_addr (other);
 
-  /* the trim unmaps both */
+  /* the trim retires both: their memory goes, their addresses stay to the last page and not one further */
   const size_t given = memctx_pool_trim (stats ().resident_bytes);
   CHECK (given == bytes + 2 * MIB);
   s = stats ();
   CHECK (s.dedicated == s0.dedicated);
   CHECK (s.mapped_bytes == s0.mapped_bytes);
-  CHECK (!memctx_owns_ptr (p));
-  CHECK (!memctx_owns_ptr (p + MIB + 77));
-  CHECK (!memctx_owns_ptr (p + bytes - 1));
-  CHECK (!memctx_owns_ptr (other_addr));
+  CHECK (s.retired_bytes == s0.retired_bytes + bytes + 2 * MIB);
+  CHECK (s.unmaps == s0.unmaps);
+  CHECK (state_of (p) == MEMCTX_PAGE_DEAD);
+  CHECK (state_of (p + 4096) == MEMCTX_PAGE_DEAD);
+  CHECK (memctx_owns_ptr (p + MIB + 77));
+  CHECK (state_of (p + bytes - 1) == MEMCTX_PAGE_DEAD);
+  CHECK (!memctx_owns_ptr (p + bytes));
+  CHECK (state_of (other_addr) == MEMCTX_PAGE_DEAD);
+  CHECK (!readable (p));
+  CHECK (!readable (p + MIB + 77));
+  CHECK (!readable (p + bytes - 1));
+  /* a late free anywhere in it: refused and counted, the backend's own to refuse */
+  const uint64_t before2 = memctx_foreign_free_count ();
+  CHECK (memctx_free_routed (&tl_state, p + 80) == 0);
+  CHECK (memctx_free_routed (&tl_state, p + MIB + 80) == 0);
+  CHECK (memctx_free_routed (&tl_state, p + 3 * MIB + 80) == 0);
+  CHECK (memctx_foreign_free_count () == before2 + 3);
+  CHECK (check () == "");
+
+  /* a request of just as many pages maps the retired one again (zero pages); one of another size does not */
+  const MEMCTX_POOL_STATS s1 = stats ();
+  again = memctx_pool_get_dedicated (MEMCTX_GENERAL, size, &resident);
+  CHECK (again == h);
+  CHECK (resident == 0);
+  CHECK (p[0] == 0);
+  CHECK (p[bytes - 1] == 0);
+  CHECK (state_of (p) == MEMCTX_PAGE_HEAD);
+  CHECK (state_of (p + 4096) == MEMCTX_PAGE_INNER);
+  CHECK (state_of (p + bytes - 1) == MEMCTX_PAGE_INNER);
+  s = stats ();
+  CHECK (s.maps == s1.maps);
+  CHECK (s.revivals == s1.revivals + 1);
+  CHECK (s.retired_bytes == s1.retired_bytes - bytes);
+  MEMCTX_HEAD *third = memctx_pool_get_dedicated (MEMCTX_GENERAL, 2 * MIB + 4096, &resident);
+  REQUIRE (third != nullptr);
+  CHECK (stats ().maps == s1.maps + 1);
+  CHECK (state_of (other_addr) == MEMCTX_PAGE_DEAD);
+  CHECK (check () == "");
+  memctx_pool_put_dedicated (again);
+  memctx_pool_put_dedicated (third);
+  (void) memctx_pool_trim (0);
   CHECK (check () == "");
 }
 
@@ -668,7 +829,7 @@ TEST_CASE ("B7 a late free reads nothing of the address", "[contract]")
   other.join ();
   CHECK (g_check_failed - failed0 < 1000);
 
-  /* 5. the segment went back to the system: nothing is mapped at the address at all */
+  /* 5. the segment was retired: nothing can be read at the address at all */
   taken.clear ();
   std::vector<char *> addrs;
   const uint64_t maps0 = stats ().maps;
@@ -689,17 +850,19 @@ TEST_CASE ("B7 a late free reads nothing of the address", "[contract]")
   char *dead = nullptr;
   for (char *a:addrs)
     {
-      if (!memctx_owns_ptr (a))
+      if (state_of (a) == MEMCTX_PAGE_DEAD)
 	{
 	  dead = a;
 	}
     }
   REQUIRE (dead != nullptr);
+  CHECK (!readable (dead + 4096 + 80));
   n = memctx_foreign_free_count ();
   CHECK (!memctx_free_checked (&tl_state, dead + 4096 + 80));
+  CHECK (memctx_free_routed (&tl_state, dead + 4096 + 80) == 0);	/* the backend's to refuse: not the private heap's */
   CHECK (!memctx_ptr_is_live (&tl_state, dead + 4096 + 80));
   CHECK (!memctx_free_checked (&tl_state, addrs.back () + 4096 + 80));
-  CHECK (memctx_foreign_free_count () == n + 2);
+  CHECK (memctx_foreign_free_count () == n + 3);
 
   /* 6. a row value: its free does nothing and counts nothing, whatever became of its block */
   memctx_hook_set_cache_cap (CACHE_CAP);
@@ -720,7 +883,9 @@ TEST_CASE ("B7 a late free reads nothing of the address", "[contract]")
   memctx_thread_release (&tl_state);
   CHECK (!row_free_unreadable (vblk, 8 * KIB, v));	/* in the pool */
   (void) memctx_pool_trim (0);
-  CHECK (!row_free_unreadable (vblk, 8 * KIB, v));	/* its pages with the system */
+  /* its pages with the system: given back, or its whole segment retired */
+  CHECK ((state_of (v) == MEMCTX_PAGE_DEAD ? memctx_free_checked (&tl_state, v) : row_free_unreadable (vblk, 8 * KIB, v))
+	 == false);
   CHECK (memctx_is_row_ptr (v));
   CHECK (memctx_foreign_free_count () == n);
   memctx_hook_set_cache_cap (CACHE_CAP);
@@ -866,30 +1031,52 @@ TEST_CASE ("B10 a request that needs more than 1 MiB takes a dedicated segment t
   MEMCTX *ctx = memctx_create (nullptr, "wide", MEMCTX_GENERAL, nullptr);
   REQUIRE (ctx != nullptr);
 
-  /* the bypass size itself (1 MiB) is a context's, and with its headers it is past the largest block */
+  /* the bypass size itself (1 MiB) is a context's: the largest block, all of it the chunk's (no header in it) */
   char *p = (char *) memctx_alloc (ctx, MIB);
   REQUIRE (p != nullptr);
-  CHECK (order_of (p) == MEMCTX_ORDER_DEDICATED);
-  CHECK (stats ().dedicated == s0.dedicated + 1);
-  CHECK (memctx_mem_allocated (ctx, false) == 8 * KIB + MIB + 4096);	/* just the pages it needs */
-  CHECK (memctx_usable_size (p) >= MIB);
+  CHECK (order_of (p) == MEMCTX_MAX_ORDER);
+  CHECK (((uintptr_t) p & (MIB - 1)) == 0);
+  CHECK (stats ().dedicated == s0.dedicated);
+  CHECK (memctx_mem_allocated (ctx, false) == 8 * KIB + MIB);
+  CHECK (memctx_usable_size (p) == MIB);
   memset (p, 0x11, MIB);
   CHECK (memctx_ptr_is_live (&tl_state, p));
   CHECK (memctx_alloc (ctx, MIB + 1) == nullptr);	/* above the bypass size: the private heap's */
 
+  /* above 1 MiB (the bypass raised): a segment of its own of just the pages the request needs, the chunk at its
+   * first byte */
   memctx_Bypass_size = 8 * MIB;
-  char *q = (char *) memctx_alloc (ctx, 5 * MIB);
+  char *q = (char *) memctx_alloc (ctx, 5 * MIB - 100);
   REQUIRE (q != nullptr);
-  CHECK (stats ().dedicated == s0.dedicated + 2);
+  CHECK (order_of (q) == MEMCTX_ORDER_DEDICATED);
+  CHECK (((uintptr_t) q & (MIB - 1)) == 0);
+  CHECK (stats ().dedicated == s0.dedicated + 1);
+  CHECK (memctx_mem_allocated (ctx, false) == 8 * KIB + MIB + 5 * MIB);
+  CHECK (memctx_usable_size (q) == 5 * MIB);
+  q[0] = 1;
   q[5 * MIB - 1] = 1;
+  CHECK (memctx_ptr_is_live (&tl_state, q));
+  CHECK (!memctx_ptr_is_live (&tl_state, q + 4096));	/* no other address in it is a chunk */
+  CHECK (!memctx_ptr_is_live (&tl_state, q + 3 * MIB));
   /* it grows in place while its pages hold it, and moves when they do not */
-  CHECK (memctx_realloc (ctx, q, 5 * MIB + 100) == q);
+  CHECK (memctx_realloc (ctx, q, 5 * MIB) == q);
   char *moved = (char *) memctx_realloc (ctx, p, 2 * MIB);
   REQUIRE (moved != nullptr);
   CHECK (moved != p);
   CHECK (moved[MIB - 1] == 0x11);
-  CHECK (stats ().dedicated == s0.dedicated + 3);	/* the old one waits in the pool, still mapped */
+  CHECK (stats ().dedicated == s0.dedicated + 2);
+  CHECK (memctx_mem_allocated (ctx, false) == 8 * KIB + 5 * MIB + 2 * MIB);	/* the 1 MiB block went back */
   CHECK (!memctx_ptr_is_live (&tl_state, p));
+  /* memctx_bypass_size 0 (SIZE_MAX here): nothing bypasses the contexts; a size no segment can be is refused */
+  memctx_Bypass_size = SIZE_MAX;
+  CHECK (!memctx_bypasses (SIZE_MAX));
+  char *wide = (char *) memctx_alloc (ctx, 20 * MIB + 1);
+  REQUIRE (wide != nullptr);
+  CHECK (memctx_usable_size (wide) == 20 * MIB + 4096);
+  CHECK (memctx_alloc (ctx, SIZE_MAX / 2 + 2) == nullptr);
+  CHECK (memctx_alloc (ctx, SIZE_MAX - 5) == nullptr);
+  memctx_free (wide);
+  memctx_Bypass_size = 8 * MIB;
 
   /* freed: the segment is the pool's at once, never the thread's cache */
   const size_t cached = tl_state.cached_bytes;
@@ -902,7 +1089,7 @@ TEST_CASE ("B10 a request that needs more than 1 MiB takes a dedicated segment t
   CHECK (check () == "");
   drain ();
   CHECK (stats ().dedicated == s0.dedicated);
-  CHECK (!memctx_owns_ptr (q));
+  CHECK (state_of (q) == MEMCTX_PAGE_DEAD);	/* retired: the backend's address still */
 }
 
 TEST_CASE ("B11 threads take and give blocks while stale addresses are freed and the pool is trimmed", "[contract]")
@@ -1016,6 +1203,15 @@ TEST_CASE ("B11 threads take and give blocks while stale addresses are freed and
 	std::this_thread::yield ();
       }
   });
+  /* the purge task's periods, as short as they come, beside the trims: two threads retire and give back at once */
+  std::atomic<size_t> purged { 0 };
+  std::thread purger ([&] {
+    while (!stop)
+      {
+	purged += memctx_pool_purge_period ();
+	std::this_thread::yield ();
+      }
+  });
   for (auto & t:threads)
     {
       t.join ();
@@ -1023,6 +1219,9 @@ TEST_CASE ("B11 threads take and give blocks while stale addresses are freed and
   stop = true;
   stale.join ();
   trimmer.join ();
+  purger.join ();
+  /* the trims above are counted by nobody (their caller would); the periods took theirs off the server's count */
+  memctx_hook_server_cached_add ((INT64) purged.load ());
 
   CHECK (stale_frees > 0);
   CHECK (stale_freed == 0);
@@ -1086,7 +1285,9 @@ TEST_CASE ("B12 the two server counters follow every byte", "[contract]")
   const size_t resident = stats ().resident_bytes;
   memctx_thread_trim (&tl_state);
   CHECK (!tl_state.pool_dirty);
-  CHECK (stats ().resident_bytes == std::min (resident, (size_t) 16 * MIB));
+  /* down to the allowance, the last block given back whole (1 MiB at most) */
+  CHECK (stats ().resident_bytes <= std::min (resident, (size_t) 16 * MIB));
+  CHECK (stats ().resident_bytes + MIB > std::min (resident, (size_t) 16 * MIB));
   CHECK (skew () == skew0);
 
   /* blocks of every state taken again and released */
@@ -1186,5 +1387,446 @@ TEST_CASE ("B13 the thread's shortcut to the block it freed into last", "[contra
   CHECK (memctx_foreign_free_count () == n);
   memctx_thread_release (&tl_state);
   CHECK (tl_state.row_base == 0);
+  CHECK (check () == "");
+}
+
+TEST_CASE ("B14 the addresses of retired dedicated segments are kept up to a count", "[contract]")
+{
+  backend ();
+  drain ();
+  const int max = memctx_hook_retired_dedicated_max ();
+  const int n = max + 3;
+  const int general0 = memctx_hook_retired_count (MEMCTX_GENERAL, true);
+  const int row0 = memctx_hook_retired_count (MEMCTX_ROW, true);
+  const MEMCTX_POOL_STATS s0 = stats ();
+  const int spare0 = memctx_hook_spare_units ();
+  std::vector<MEMCTX_HEAD *> heads;
+  std::vector<char *> addrs;
+  size_t resident;
+
+  REQUIRE (general0 <= max);
+  /* each of another size, none the size of a segment the cases before retired: every one takes a fresh address */
+  for (int i = 0; i < n; i++)
+    {
+      MEMCTX_HEAD *h = memctx_pool_get_dedicated (MEMCTX_GENERAL, 11 * MIB + (size_t) (i + 1) * 4096, &resident);
+      REQUIRE (h != nullptr);
+      heads.push_back (h);
+      addrs.push_back (memctx_hook_head_addr (h));
+    }
+  CHECK (stats ().maps == s0.maps + (uint64_t) n);
+  for (MEMCTX_HEAD * h:heads)
+    {
+      memctx_pool_put_dedicated (h);
+    }
+  CHECK (stats ().retires == s0.retires);
+  (void) memctx_pool_trim (0);
+  MEMCTX_POOL_STATS s = stats ();
+  CHECK (s.retires == s0.retires + (uint64_t) n);
+  /* no more than the count stay; the ones retired first went back for good */
+  CHECK (memctx_hook_retired_count (MEMCTX_GENERAL, true) == max);
+  CHECK (s.unmaps == s0.unmaps + (uint64_t) (general0 + n - max));
+  int kept = 0, gone = 0;
+  for (char *a:addrs)
+    {
+      if (memctx_owns_ptr (a))
+	{
+	  kept++;
+	  CHECK (state_of (a) == MEMCTX_PAGE_DEAD);
+	  CHECK (memctx_free_routed (&tl_state, a + 80) == 0);
+	}
+      else
+	{
+	  gone++;
+	  /* the limit: no longer the backend's address -- its free is the caller's other heap's */
+	  CHECK (memctx_unit_of (a) == nullptr);
+	  CHECK (memctx_free_routed (&tl_state, a + 80) == MEMCTX_FREE_FOREIGN);
+	}
+    }
+  CHECK (kept + gone == n);
+  CHECK (gone == n - max);	/* the ones the cases before retired were older still: they went first */
+  /* the units of the segments that went are spare again */
+  CHECK (memctx_hook_spare_units () > spare0);
+  CHECK (check () == "");
+
+  /* one of the kept sizes is mapped again at its address; one of a size that went takes a fresh address */
+  size_t kept_size = 0, gone_size = 0;
+  char *kept_addr = nullptr;
+  for (int i = 0; i < n; i++)
+    {
+      if (memctx_owns_ptr (addrs[i]))
+	{
+	  kept_size = 11 * MIB + (size_t) (i + 1) * 4096;
+	  kept_addr = addrs[i];
+	}
+      else
+	{
+	  gone_size = 11 * MIB + (size_t) (i + 1) * 4096;
+	}
+    }
+  REQUIRE (kept_addr != nullptr);
+  REQUIRE (gone_size != 0);
+  const MEMCTX_POOL_STATS s1 = stats ();
+  MEMCTX_HEAD *a = memctx_pool_get_dedicated (MEMCTX_GENERAL, kept_size, &resident);
+  REQUIRE (a != nullptr);
+  CHECK (memctx_hook_head_addr (a) == kept_addr);
+  CHECK (stats ().maps == s1.maps);
+  CHECK (stats ().revivals == s1.revivals + 1);
+  MEMCTX_HEAD *b = memctx_pool_get_dedicated (MEMCTX_GENERAL, gone_size, &resident);
+  REQUIRE (b != nullptr);
+  CHECK (stats ().maps == s1.maps + 1);
+  memctx_pool_put_dedicated (a);
+  memctx_pool_put_dedicated (b);
+  (void) memctx_pool_trim (0);
+  CHECK (memctx_hook_retired_count (MEMCTX_GENERAL, true) == max);
+  CHECK (check () == "");
+
+  /* ROW: every address stays (a thread may remember its 1 MiB as ROW) */
+  heads.clear ();
+  const uint64_t unmaps1 = stats ().unmaps;
+  for (int i = 0; i < n; i++)
+    {
+      MEMCTX_HEAD *h = memctx_pool_get_dedicated (MEMCTX_ROW, 7 * MIB + (size_t) (i + 1) * 4096, &resident);
+      REQUIRE (h != nullptr);
+      heads.push_back (h);
+    }
+  for (MEMCTX_HEAD * h:heads)
+    {
+      CHECK (memctx_is_row_ptr (memctx_hook_head_addr (h) + 80));
+      memctx_pool_put_dedicated (h);
+    }
+  (void) memctx_pool_trim (0);
+  CHECK (memctx_hook_retired_count (MEMCTX_ROW, true) == row0 + n);
+  CHECK (stats ().unmaps == unmaps1);
+  for (MEMCTX_HEAD * h:heads)
+    {
+      CHECK (memctx_is_row_ptr (memctx_hook_head_addr (h) + 80));
+      CHECK (memctx_free_routed (&tl_state, memctx_hook_head_addr (h) + 80) == 0);
+    }
+  CHECK (check () == "");
+}
+
+/* MAX-order blocks from the pool, written so that their pages are the server's */
+static std::vector<MEMCTX_HEAD *>
+take_mib (int kind, int n, size_t *resident_sum = nullptr)
+{
+  std::vector<MEMCTX_HEAD *> blocks;
+  for (int i = 0; i < n; i++)
+    {
+      size_t resident;
+      MEMCTX_HEAD *h = memctx_pool_get (kind, MEMCTX_MAX_ORDER, &resident);
+      REQUIRE (h != nullptr);
+      memset (memctx_hook_head_addr (h), 0x21, MIB);
+      blocks.push_back (h);
+      if (resident_sum != nullptr)
+	{
+	  *resident_sum += resident;
+	}
+    }
+  return blocks;
+}
+
+static void
+put_all (std::vector<MEMCTX_HEAD *> &blocks)
+{
+  for (size_t i = 0; i < blocks.size (); i += 64)
+    {
+      memctx_pool_put (blocks.data () + i, (int) std::min<size_t> (64, blocks.size () - i));
+    }
+}
+
+TEST_CASE ("B15 a period of the purge task gives back what stayed free for all of it, and no more", "[contract]")
+{
+  backend ();
+  drain ();
+  (void) memctx_pool_purge_period ();	/* a period begins with nothing free that is the server's */
+  const MEMCTX_POOL_STATS s0 = stats ();
+  REQUIRE (s0.resident_bytes == 0);
+  CHECK (s0.resident_low_bytes == 0);
+  const INT64 cached0 = memctx_hook_server_cached_raw ();
+  size_t given_total = 0, given;
+
+  /* what a large query held comes back to the pool: 32 MiB */
+  std::vector<MEMCTX_HEAD *> blocks = take_mib (MEMCTX_GENERAL, 32);
+  std::vector<char *> addrs;
+  for (MEMCTX_HEAD * h:blocks)
+    {
+      addrs.push_back (memctx_hook_head_addr (h));
+    }
+  put_all (blocks);
+  CHECK (stats ().resident_bytes == 32 * MIB);
+  /* the period it came back in: it was not free for all of that period */
+  CHECK (memctx_pool_purge_period () == 0);
+  CHECK (stats ().resident_bytes == 32 * MIB);
+  CHECK (stats ().resident_low_bytes == 32 * MIB);
+
+  /* periods in which the pool's memory comes and goes: nothing goes back, however much is free when they end */
+  for (int period = 0; period < 5; period++)
+    {
+      size_t resident = 0;
+      blocks = take_mib (MEMCTX_GENERAL, 32, &resident);
+      CHECK (resident == 32 * MIB);	/* the pages still the server's are taken first */
+      CHECK (stats ().resident_bytes == 0);
+      CHECK (stats ().resident_low_bytes == 0);
+      put_all (blocks);
+      CHECK (memctx_pool_purge_period () == 0);
+      CHECK (stats ().resident_bytes == 32 * MIB);
+    }
+  CHECK (stats ().maps == s0.maps + (stats ().segments - s0.segments) - (stats ().revivals - s0.revivals));
+  CHECK (check () == "");
+
+  /* a period that needed 20 MiB of it at most: the other 12 go back -- from the segment at the highest address
+   * down, a segment from its low end up -- and the 20 stay */
+  blocks = take_mib (MEMCTX_GENERAL, 20);
+  CHECK (stats ().resident_low_bytes == 12 * MIB);
+  put_all (blocks);
+  given = memctx_pool_purge_period ();
+  given_total += given;
+  CHECK (given == 12 * MIB);
+  CHECK (stats ().resident_bytes == 20 * MIB);
+  CHECK (memctx_hook_server_cached_raw () == cached0 - (INT64) given_total);
+  {
+    std::vector<char *> order = addrs;
+    auto seg_top = [&] (char *a) {
+      char *top = a;
+      for (char *b:addrs)
+	{
+	  if (memctx_hook_segment_of (b) == memctx_hook_segment_of (a) && b > top)
+	    {
+	      top = b;
+	    }
+	}
+      return top;
+    };
+    std::sort (order.begin (), order.end (), [&] (char *a, char *b) {
+      char *ta = seg_top (a), *tb = seg_top (b);
+      return (ta != tb) ? ta > tb : a < b;
+    });
+    int wrong = 0;
+    for (size_t i = 0; i < order.size (); i++)
+      {
+	/* given back: its pages say so -- or, its whole segment left with nothing, that the segment was retired in
+	 * the same call */
+	const int state = state_of (order[i] + 4096);
+	wrong += (i < 12) ? (state != MEMCTX_PAGE_RETURNED && state != MEMCTX_PAGE_DEAD) : (state != MEMCTX_PAGE_FREE);
+      }
+    CHECK (wrong == 0);
+  }
+  CHECK (check () == "");
+
+  /* a period nothing was needed in: all of it goes back, and the segments left with nothing retire in the same call */
+  const uint64_t retires1 = stats ().retires;
+  given = memctx_pool_purge_period ();
+  given_total += given;
+  CHECK (given == 20 * MIB);
+  CHECK (stats ().resident_bytes == 0);
+  CHECK (stats ().segments == s0.segments);
+  CHECK (stats ().retires > retires1);
+  CHECK (stats ().mapped_bytes == s0.mapped_bytes);
+  CHECK (memctx_pool_purge_period () == 0);
+  CHECK (check () == "");
+
+  /* never more than the period's least: a block with more pages still the server's than that stays whole */
+  blocks = take_mib (MEMCTX_GENERAL, 1);
+  put_all (blocks);
+  CHECK (memctx_pool_purge_period () == 0);	/* came back in this period */
+  {
+    size_t resident;
+    MEMCTX_HEAD *small = memctx_pool_get (MEMCTX_GENERAL, 1, &resident);
+    REQUIRE (small != nullptr);
+    CHECK (resident == 8 * KIB);
+    CHECK (stats ().resident_low_bytes == MIB - 8 * KIB);
+    memctx_pool_put (&small, 1);
+  }
+  CHECK (stats ().resident_bytes == MIB);	/* one block of 1 MiB again */
+  CHECK (memctx_pool_purge_period () == 0);	/* 1 MiB does not fit in the 1016 KiB nothing needed */
+  CHECK (stats ().resident_bytes == MIB);
+  given = memctx_pool_purge_period ();	/* a period that needed none of it */
+  given_total += given;
+  CHECK (given == MIB);
+  CHECK (stats ().resident_bytes == 0);
+
+  /* a dedicated segment nobody holds: the same rule, and it is retired whole */
+  {
+    size_t resident;
+    const MEMCTX_POOL_STATS s1 = stats ();
+    MEMCTX_HEAD *d = memctx_pool_get_dedicated (MEMCTX_GENERAL, 3 * MIB, &resident);
+    REQUIRE (d != nullptr);
+    char *p = memctx_hook_head_addr (d);
+    memset (p, 0x44, 3 * MIB);
+    memctx_pool_put_dedicated (d);
+    CHECK (stats ().resident_bytes == 3 * MIB);
+    CHECK (memctx_pool_purge_period () == 0);
+    CHECK (stats ().dedicated == s1.dedicated + 1);
+    CHECK (state_of (p) == MEMCTX_PAGE_FREE);
+    given = memctx_pool_purge_period ();
+    given_total += given;
+    CHECK (given == 3 * MIB);
+    CHECK (stats ().dedicated == s1.dedicated);
+    CHECK (state_of (p) == MEMCTX_PAGE_DEAD);
+    CHECK (!readable (p));
+  }
+  CHECK (memctx_hook_server_cached_raw () == cached0 - (INT64) given_total);
+  /* the blocks came from the pool directly, counted by no thread: put the server's count back where it was */
+  memctx_hook_server_cached_add ((INT64) given_total);
+  CHECK (check () == "");
+}
+
+TEST_CASE ("B16 a thread gives nothing back where the purge task runs", "[contract]")
+{
+  backend ();
+  drain ();
+  (void) memctx_pool_purge_period ();
+  const size_t spike = 40;
+  const INT64 cached0 = memctx_hook_server_cached_raw ();
+
+  for (int task = 1; task >= 0; task--)
+    {
+      memctx_hook_set_purge_task (task);
+      MEMCTX *ctx = memctx_create (nullptr, "spike", MEMCTX_GENERAL, nullptr);
+      REQUIRE (ctx != nullptr);
+      for (size_t i = 0; i < spike; i++)
+	{
+	  char *p = (char *) memctx_alloc (ctx, MIB - 4096);
+	  REQUIRE (p != nullptr);
+	  memset (p, 0x55, MIB - 4096);
+	}
+      memctx_delete (ctx);
+      const size_t before = stats ().resident_bytes;
+      CHECK (before >= (spike - 1) * MIB);	/* 1 MiB blocks are past the thread's cap: they went to the pool */
+      CHECK (tl_state.pool_dirty);
+      memctx_thread_trim (&tl_state);	/* the end of the query */
+      CHECK (!tl_state.pool_dirty);
+      if (task)
+	{
+	  /* the pool is the task's: nothing went back */
+	  CHECK (stats ().resident_bytes == before);
+	  CHECK (memctx_server_mem_cached () >= before);
+	  /* ... until a period nothing needed it in */
+	  (void) memctx_pool_purge_period ();
+	  CHECK (memctx_pool_purge_period () == before);
+	  CHECK (stats ().resident_bytes == 0);
+	}
+      else
+	{
+	  /* no task (SA, a server before its daemons start): the thread trims the pool to its allowance */
+	  CHECK (stats ().resident_bytes <= 16 * MIB);
+	  CHECK (stats ().resident_bytes > 0);
+	}
+    }
+  /* everything goes back: the server's count of memory kept outside contexts is where it was, whether the task, the
+   * thread at its query's end or this last trim (whose caller takes what it returns off the count) gave it back */
+  memctx_thread_release (&tl_state);
+  memctx_hook_server_cached_add (-(INT64) memctx_pool_trim (0));
+  CHECK (stats ().resident_bytes == 0);
+  CHECK ((INT64) memctx_server_mem_cached () == cached0);
+
+  /* when the task is due: at its interval, never within a second of its last period, never with the interval 0 */
+  CHECK (!memctx_purge_due (0, 100000));
+  CHECK (memctx_purge_due (10000, 100000));
+  CHECK (!memctx_purge_due (10000, 100500));	/* woken ahead of its interval, too soon */
+  CHECK (!memctx_purge_due (0, 200000));
+  CHECK (memctx_purge_due (10000, 101000));
+  CHECK (memctx_purge_due (1000, 102000));
+  memctx_purge_wakeup ();	/* no task: nothing to wake */
+  CHECK (check () == "");
+}
+
+TEST_CASE ("B17 a late free of a large chunk whose block now holds small chunks reads nothing before the block", "[defect]")
+{
+  backend ();
+  drain ();
+  memctx_hook_set_cache_cap (CACHE_CAP);
+  MEMCTX *ctx = memctx_create (nullptr, "reuse", MEMCTX_GENERAL, nullptr);
+  REQUIRE (ctx != nullptr);
+
+  /* two large chunks of 32 KiB next to each other: the lower one stays, so what lies before the upper one is memory
+   * of the test's own */
+  std::vector<char *> larges;
+  char *lo = nullptr, *hi = nullptr;
+  for (int i = 0; i < 16 && hi == nullptr; i++)
+    {
+      char *p = (char *) memctx_alloc (ctx, 32 * KIB);
+      REQUIRE (p != nullptr);
+      for (char *q:larges)
+	{
+	  if (q + 32 * KIB == p || p + 32 * KIB == q)
+	    {
+	      lo = std::min (p, q);
+	      hi = std::max (p, q);
+	    }
+	}
+      larges.push_back (p);
+    }
+  REQUIRE (hi != nullptr);
+  CHECK (order_of (hi) == 3);
+  for (char *q:larges)
+    {
+      if (q != lo && q != hi)
+	{
+	  memctx_free (q);
+	}
+    }
+  /* the upper chunk goes: its block is the first the thread hands out for that order again */
+  memctx_free (hi);
+  CHECK (!memctx_ptr_is_live (&tl_state, hi));
+
+  /* the context grows by small chunks until it takes that block (8, 16, then 32 KiB) to carve them from */
+  bool taken = false;
+  for (int i = 0; i < 64 && !taken; i++)
+    {
+      char *c = (char *) memctx_alloc (ctx, 2000);
+      REQUIRE (c != nullptr);
+      taken = (c >= hi && c < hi + 32 * KIB);
+    }
+  REQUIRE (taken);
+  CHECK (state_of (hi) == MEMCTX_PAGE_HEAD);
+  CHECK (order_of (hi) == 3);
+
+  /* the eight bytes before the block: made to look like the header of a chunk of the context's epoch (they are the
+   * end of the lower chunk -- any value's bytes may be there) */
+  MEMCTX_CHUNK forged = { 3, 0x4c56, ctx->epoch };
+  memcpy (hi - sizeof (forged), &forged, sizeof (forged));
+
+  /* the late free of the large chunk: refused and counted, nothing pushed onto a free list */
+  const uint64_t n = memctx_foreign_free_count ();
+  void *const list3 = ctx->freelist[3];
+  CHECK (!memctx_ptr_is_live (&tl_state, hi));
+  CHECK (memctx_ptr_context (&tl_state, hi) == nullptr);
+  CHECK (!memctx_free_checked (&tl_state, hi));
+  CHECK (memctx_foreign_free_count () == n + 1);
+  CHECK (ctx->freelist[3] == list3);
+  /* ... also with the pages before the block unreadable: nothing is read there */
+  CHECK (!free_unreadable (lo, 32 * KIB, hi));
+  CHECK (memctx_foreign_free_count () == n + 2);
+  /* the same for any address in the block's header; the first chunk of the block is still a chunk */
+  CHECK (!memctx_free_checked (&tl_state, hi + 16));
+  CHECK (!memctx_free_checked (&tl_state, hi + 64));
+  CHECK (memctx_foreign_free_count () == n + 4);
+  char *first = hi + MEMCTX_GENERAL_DATA_OFFSET + MEMCTX_CHUNK_HEADER_SIZE;
+  CHECK (memctx_ptr_context (&tl_state, first) == ctx);
+  CHECK (memctx_free_checked (&tl_state, first));
+  CHECK (memctx_foreign_free_count () == n + 4);
+
+  /* a chunk that happens to start right after an 8 KiB boundary inside a larger block is still a chunk: the inline
+   * path leaves such an address to the slow one, which looks at the block it lies in */
+  int near_boundary = 0;
+  for (int i = 0; i < 2000; i++)
+    {
+      char *c = (char *) memctx_alloc (ctx, 16);
+      REQUIRE (c != nullptr);
+      if (((uintptr_t) c & (8 * KIB - 1)) < MEMCTX_GENERAL_DATA_OFFSET + MEMCTX_CHUNK_HEADER_SIZE && order_of (c) >= 2
+	  && ((uintptr_t) c & ((4096u << order_of (c)) - 1)) >= 8 * KIB)
+	{
+	  near_boundary++;
+	  CHECK (memctx_ptr_context (&tl_state, c) == ctx);
+	  CHECK (memctx_free_checked (&tl_state, c));
+	  CHECK (memctx_alloc (ctx, 16) == c);
+	}
+    }
+  CHECK (near_boundary > 0);
+  CHECK (memctx_foreign_free_count () == n + 4);
+
+  memctx_delete (ctx);
+  drain ();
   CHECK (check () == "");
 }

@@ -124,6 +124,15 @@ block_of (const void *p)
   return (MEMCTX_BLOCK *) (unit->base + ((uintptr_t) (head - unit->head) << (MEMCTX_PAGE_SHIFT + 1)));
 }
 
+/* whether the block an address lies in holds one large chunk: its head says so -- such a block has no header in it */
+static bool
+is_large (const void *p)
+{
+  MEMCTX_UNIT *unit = memctx_unit_of (p);
+  const int page = memctx_unit_page (unit, p);
+  return ((uintptr_t) memctx_unit_head (unit, p, page)->ctx & MEMCTX_HEAD_LARGE) != 0;
+}
+
 /* the order of the block an address lies in */
 static int
 order_of (const void *p)
@@ -331,14 +340,15 @@ TEST_CASE ("T3b requests of 8 KiB and 16 KiB share blocks, and a block's rest is
       REQUIRE (memctx_alloc (g, 8192) != nullptr);
     }
   CHECK (memctx_mem_allocated (g, false) <= before + 128 * KIB + 256 * KIB);
-  /* above the last class: a block of its own, of the order that holds the chunk and its headers */
+  /* above the last class: a block of its own, of the order that holds the chunk -- the chunk is the whole block */
   void *big = memctx_alloc (g, 16393);
   REQUIRE (big != nullptr);
-  CHECK (block_of (big)->large == 1);
+  CHECK (is_large (big));
+  CHECK ((void *) block_of (big) == big);
   CHECK (order_of (big) == 3);
   void *slot64 = memctx_alloc (g, 65536);
   REQUIRE (slot64 != nullptr);
-  CHECK (order_of (slot64) == 5);	/* 64 KiB and 80 bytes of headers: 128 KiB (written pages only cost memory) */
+  CHECK (order_of (slot64) == 4);	/* 64 KiB in a block of 64 KiB: no header takes any of it */
 #if !defined (NDEBUG)
   const int failed = g_check_failed.load ();
 #endif
@@ -406,17 +416,64 @@ TEST_CASE ("T4 large chunk returns its block at once", "[contract]")
   REQUIRE (big != nullptr);
   CHECK (((uintptr_t) big % MEMCTX_ALIGN) == 0);
   memset (big, 1, 100 * 1024);
-  MEMCTX_BLOCK *blk = block_of (big);
-  CHECK (blk->large == 1);
-  CHECK (blk->order == 5);	/* 80 + 100 KiB: 128 KiB */
-  CHECK (blk->bytes == 128 * KIB);
-  CHECK (((uintptr_t) blk % (128 * KIB)) == 0);	/* aligned to its size */
+  CHECK (is_large (big));
+  CHECK (order_of (big) == 5);	/* 100 KiB: 128 KiB */
+  CHECK (memctx_usable_size (big) == 128 * KIB);
+  CHECK ((void *) block_of (big) == big);	/* the chunk is the block, from its first byte */
+  CHECK (((uintptr_t) big % (128 * KIB)) == 0);	/* aligned to its size */
+  CHECK (owner_of (big) == g);
+  CHECK (owner_of ((char *) big + 4096) == nullptr);	/* no other address in it is a chunk */
   CHECK (memctx_mem_allocated (g, false) == before + 128 * KIB);
   CHECK (memctx_server_mem_allocated () == server_before + 128 * KIB);
   memctx_free (big);
   CHECK (memctx_mem_allocated (g, false) == before);
   CHECK (memctx_server_mem_allocated () == server_before);
   CHECK (owner_of (big) == nullptr);
+
+  /* a request of a power of two takes the block of its own size: no header in the block, none before the chunk
+   * (with them 64 KiB took 128 KiB); one byte more takes the next */
+  std::vector<char *> held;
+  size_t sum = 0;
+  for (int o = 3; o <= MEMCTX_MAX_ORDER; o++)
+    {
+      const size_t size = MEMCTX_PAGE_SIZE << o;
+      char *p = (char *) memctx_alloc (g, size);
+      REQUIRE (p != nullptr);
+      CHECK (order_of (p) == o);
+      CHECK (((uintptr_t) p % size) == 0);
+      CHECK (memctx_usable_size (p) == size);
+      memset (p, 0x40 + o, size);	/* all of it is the caller's */
+      held.push_back (p);
+      sum += size;
+    }
+  CHECK (memctx_mem_allocated (g, false) == before + sum);
+  CHECK (memctx_server_mem_allocated () == server_before + sum);
+  for (int o = 3; o <= MEMCTX_MAX_ORDER; o++)
+    {
+      char *p = held[o - 3];
+      CHECK ((p[0] == 0x40 + o && p[(MEMCTX_PAGE_SIZE << o) - 1] == 0x40 + o));
+      CHECK (owner_of (p) == g);
+    }
+  char *more = (char *) memctx_alloc (g, 32 * KIB + 1);
+  REQUIRE (more != nullptr);
+  CHECK (order_of (more) == 4);
+  /* freed in any order, and the rest by the reset: every block goes back */
+  memctx_free (held[2]);
+  memctx_free (held[0]);
+  memctx_free (more);
+  CHECK (memctx_mem_allocated (g, false) == before + sum - 128 * KIB - 32 * KIB);
+  memctx_reset (g);
+  CHECK (memctx_server_mem_allocated () == server_before);
+  for (char *p:held)
+    {
+      CHECK (owner_of (p) == nullptr);
+    }
+#if defined (NDEBUG)
+  /* a late free of one of them, its block in the thread's cache or the pool: refused, nothing read */
+  const uint64_t refused = memctx_foreign_free_count ();
+  memctx_free (held[1]);
+  CHECK (memctx_foreign_free_count () == refused + 1);
+#endif
   memctx_delete (g);
   clean_thread ();
 }
@@ -649,7 +706,7 @@ TEST_CASE ("T10 realloc", "[contract]")
   char *big = (char *) memctx_realloc (g, b, 50000);	/* into a large chunk */
   REQUIRE (big != nullptr);
   CHECK (memcmp (big, "0123456789abcdefghi", 20) == 0);
-  CHECK (block_of (big)->large == 1);
+  CHECK (is_large (big));
 
   char *x = (char *) memctx_alloc (r, 16);
   memcpy (x, "row-value-0123", 15);
@@ -789,18 +846,28 @@ TEST_CASE ("T16 blocks up to the threshold: the order that holds the request, ex
   const size_t g0 = memctx_mem_allocated (g, false), r0 = memctx_mem_allocated (r, false);
   const size_t thread0 = tl_state.mem_allocated, server0 = memctx_server_mem_allocated ();
 
-  /* 72 + 8 + 200 KiB: a block of 256 KiB */
+  /* 200 KiB: a block of 256 KiB */
   void *m = memctx_alloc (g, (size_t) 200 << 10);
   REQUIRE (m != nullptr);
   CHECK (order_of (m) == 6);
   CHECK (memctx_mem_allocated (g, false) == g0 + 256 * KIB);
-  /* 1 MiB, the threshold: with its headers past the largest block -- a segment of its own, one page more */
+  /* 1 MiB, the threshold: the largest block, all of it the chunk's.  One byte more is the private heap's; with the
+   * threshold raised it takes a segment of its own, of just its pages */
   const size_t own = BYPASS + MEMCTX_PAGE_SIZE;
-  void *a = memctx_alloc (g, BYPASS);
+  void *top = memctx_alloc (g, BYPASS);
+  REQUIRE (top != nullptr);
+  memset (top, 3, BYPASS);
+  CHECK (order_of (top) == MEMCTX_MAX_ORDER);
+  CHECK (memctx_usable_size (top) == BYPASS);
+  memctx_free (top);
+  CHECK (memctx_mem_allocated (g, false) == g0 + 256 * KIB);
+  memctx_Bypass_size = 2 * BYPASS;
+  void *a = memctx_alloc (g, BYPASS + 1);
+  memctx_Bypass_size = BYPASS;
   REQUIRE (a != nullptr);
-  memset (a, 3, BYPASS);
+  memset (a, 3, BYPASS + 1);
   CHECK (order_of (a) == MEMCTX_ORDER_DEDICATED);
-  CHECK (block_of (a)->bytes == own);
+  CHECK (memctx_usable_size (a) == own);
   CHECK (memctx_mem_allocated (g, false) == g0 + 256 * KIB + own);
   /* a ROW request of 1 MiB: 64 + 1 MiB, a segment of the ROW kind */
   void *ra = memctx_alloc (r, BYPASS);
@@ -824,7 +891,9 @@ TEST_CASE ("T16 blocks up to the threshold: the order that holds the request, ex
   CHECK (pool ().resident_bytes == p0.resident_bytes + own);
   CHECK (memctx_mem_allocated (g, false) == g0 + 256 * KIB);
   /* a request of the same pages takes it back */
-  void *b = memctx_alloc (g, BYPASS - 16);
+  memctx_Bypass_size = 2 * BYPASS;
+  void *b = memctx_alloc (g, BYPASS + 4000);
+  memctx_Bypass_size = BYPASS;
   CHECK (b == a);
   CHECK (pool ().resident_bytes == p0.resident_bytes);
   CHECK (pool ().maps == p0.maps);
@@ -837,10 +906,11 @@ TEST_CASE ("T16 blocks up to the threshold: the order that holds the request, ex
   CHECK (tl_state.cached_bytes == cached0);
   memctx_free (m2);
   memctx_delete (g);
-  /* the end of the query: the dedicated segments go back to the system (the GENERAL one unmapped, the ROW one its
-   * pages only) */
+  /* the end of the query: the dedicated segments are retired, the GENERAL one and the ROW one alike -- their memory
+   * goes back to the system, their addresses stay the backend's and of their kind */
   memctx_thread_trim (&tl_state);
-  CHECK_FALSE (memctx_owns_ptr (a));
+  CHECK ((memctx_ptr_page (a) & MEMCTX_PAGE_STATE_MASK) == MEMCTX_PAGE_DEAD);
+  CHECK ((memctx_ptr_page (ra) & MEMCTX_PAGE_STATE_MASK) == MEMCTX_PAGE_DEAD);
   CHECK (memctx_is_row_ptr (ra));
   CHECK (memctx_server_mem_allocated () == server0 - thread0);	/* g and r held every block of the thread */
   clean_thread ();
@@ -888,7 +958,7 @@ TEST_CASE ("T17 above the threshold: refused, counted; a dedicated block goes to
   REQUIRE (big != nullptr);
   memset (big, 9, (size_t) 2 << 20);
   CHECK (order_of (big) == MEMCTX_ORDER_DEDICATED);
-  const size_t own = ((size_t) 2 << 20) + MEMCTX_PAGE_SIZE;	/* 80 bytes of headers: one page more */
+  const size_t own = (size_t) 2 << 20;	/* just its pages: nothing of the segment is a header */
   CHECK (tl_state.mem_allocated == held + own);
   CHECK (pool ().dedicated == p0.dedicated + 1);
   memctx_free (big);
@@ -897,8 +967,8 @@ TEST_CASE ("T17 above the threshold: refused, counted; a dedicated block goes to
   CHECK (tl_state.mem_allocated == held);
   memctx_delete (g);
   memctx_thread_trim (&tl_state);
-  CHECK (pool ().dedicated == p0.dedicated);	/* unmapped at the trim */
-  CHECK_FALSE (memctx_owns_ptr (big));
+  CHECK (pool ().dedicated == p0.dedicated);	/* retired at the trim: no memory, the address kept */
+  CHECK ((memctx_ptr_page (big) & MEMCTX_PAGE_STATE_MASK) == MEMCTX_PAGE_DEAD);
   clean_thread ();
 }
 
@@ -910,16 +980,14 @@ TEST_CASE ("T19 the threshold fits a context, usable size", "[contract]")
   REQUIRE ((g && r));
   void *at = memctx_alloc (g, BYPASS);
   REQUIRE (at != nullptr);
-  CHECK (order_of (at) == MEMCTX_ORDER_DEDICATED);
-  CHECK (memctx_usable_size (at)
-	 == BYPASS + MEMCTX_PAGE_SIZE - MEMCTX_LARGE_CHUNK_OFFSET - MEMCTX_CHUNK_HEADER_SIZE);
-  CHECK (memctx_usable_size (at) >= BYPASS);
+  CHECK (order_of (at) == MEMCTX_MAX_ORDER);
+  CHECK (memctx_usable_size (at) == BYPASS);
   memctx_free (at);
 
   void *s = memctx_alloc (g, 100);
   CHECK (memctx_usable_size (s) == 136);	/* the class that holds 128 bytes and 8 more */
   void *l = memctx_alloc (g, 20000);
-  CHECK (memctx_usable_size (l) == 32 * KIB - MEMCTX_LARGE_CHUNK_OFFSET - MEMCTX_CHUNK_HEADER_SIZE);
+  CHECK (memctx_usable_size (l) == 32 * KIB);
   char *x = (char *) memctx_alloc (r, 40);
   (void) memctx_alloc (r, 24);
   CHECK (memctx_usable_size (x) == 48 + 32);	/* up to the bump pointer: its own 48 bytes and the next 32 */
@@ -1086,17 +1154,19 @@ TEST_CASE ("T23 a spike's memory goes back to the system, and comes again when a
   memctx_thread_release (&tl_state);
   const MEMCTX_POOL_STATS low_tide = pool ();
   CHECK (low_tide.resident_bytes <= (size_t) 16 << 20);
-  /* the GENERAL segments left with nothing of the server's are unmapped: the address space and the commit count go
-   * down with them (a ROW segment stays mapped, its pages gone) */
-  CHECK (low_tide.unmaps > high.unmaps);
+  /* the segments left with nothing of the server's are retired, GENERAL and ROW alike: their memory and their place
+   * in the commit count go, their addresses stay (no address goes back to the system) */
+  CHECK (low_tide.retires > high.retires);
+  CHECK (low_tide.unmaps == high.unmaps);
   CHECK (low_tide.mapped_bytes < high.mapped_bytes);
-  /* everything given back: one GENERAL segment stays, and the ROW ones */
+  CHECK (low_tide.mapped_bytes + low_tide.retired_bytes == high.mapped_bytes + high.retired_bytes);
+  /* everything given back: one segment of each kind stays mapped */
   (void) memctx_pool_trim (0);
   memctx_thread_trim_slow (&tl_state);
   CHECK (pool ().resident_bytes == 0);
 
-  /* a late free of a value up there is settled by the page map and the page states: nothing is read (the GENERAL
-   * address may not be mapped any more) */
+  /* a late free of a value up there is settled by the page map and the page states: nothing is read (nothing may
+   * be mapped there to read any more) */
   const uint64_t refused = memctx_foreign_free_count ();
   const int checks = g_check_failed.load ();
   memctx_free (top_row);	/* a row value: nothing to do */

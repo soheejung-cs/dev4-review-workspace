@@ -48,9 +48,11 @@
  *   B11 [contract] the blocks kept outside contexts count in S (review r4924474659): blocks released into the
  *       thread's cache and into the pool leave S where it was, the trim takes out what the pool gives back to the
  *       system and leaves the rest in
- *   L1 [contract] large chunk: 16 byte aligned, outside the range, counted in the context, the thread and the
- *       server; memctx_free_large gives it back
- *   L2 [contract] calloc_large is zeroed (2 MiB); a chunk of no context is plain (no count anywhere)
+ *   L1 [contract] large chunk: a block of the backend's own whatever its size (no malloc: 100 bytes take 16 KiB,
+ *       64 KiB a block of 64 KiB, 3 MiB a segment of 3 MiB), the chunk at the block's first byte, counted in the
+ *       context, the thread and the server by its block; memctx_free_large gives it back
+ *   L2 [contract] calloc_large is zeroed: pages fresh from the system are left untouched (none becomes resident),
+ *       a block the thread kept, written before, is cleared
  *   L3 [contract] reset frees the large chunks left, after the callbacks (which still read them); a ROW context
  *       with a chunk takes the slow reset; delete frees what is left; the counts return to the blocks alone
  *   L4 [contract] (debug build) a double free, a pointer that is no large chunk, a chunk freed by another thread:
@@ -73,6 +75,8 @@
 #include <random>
 #include <string>
 #include <thread>
+
+#include <sys/mman.h>
 
 /* ---- fakes ---- */
 static thread_local MEMCTX_THREAD tl_state;
@@ -901,7 +905,7 @@ TEST_CASE ("B11 the blocks kept outside contexts count in the server's work memo
 /* ---------------------------------------------------------------------------------------- */
 /* large chunks */
 
-TEST_CASE ("L1 a large chunk is counted with its context", "[contract]")
+TEST_CASE ("L1 a large chunk is a block of the backend's, counted where its context is", "[contract]")
 {
   backend ();
   flush ();
@@ -912,45 +916,102 @@ TEST_CASE ("L1 a large chunk is counted with its context", "[contract]")
 
   char *p = (char *) memctx_alloc_large (ctx, 3 * MIB);
   REQUIRE (p != nullptr);
-  CHECK (((uintptr_t) p % MEMCTX_ALIGN) == 0);
-  CHECK (!memctx_owns_ptr (p));
+  CHECK (((uintptr_t) p % MIB) == 0);	/* a segment of its own, the chunk at its first byte */
+  CHECK (memctx_owns_ptr (p));		/* the backend's: not malloc's */
+  CHECK ((memctx_ptr_page (p) & MEMCTX_PAGE_ORDER_MASK) == MEMCTX_ORDER_DEDICATED);
+  CHECK (!memctx_owns_ptr (p + 3 * MIB));	/* just its pages */
   memset (p, 0x5a, 3 * MIB);
   CHECK (memctx_mem_allocated (ctx, false) == c0 + 3 * MIB);
   CHECK (tl_state.mem_allocated == t0 + 3 * MIB);
   CHECK (memctx_server_mem_allocated () == s0 + 3 * MIB);
-  CHECK (ctx->large_head != nullptr);
+  CHECK (ctx->large_blocks != nullptr);
+  CHECK (memctx_ptr_context (&tl_state, p) == ctx);
 
+  /* below 1 MiB: a block of the power of two that holds it, 16 KiB at least */
+  char *small = (char *) memctx_alloc_large (ctx, 100);
+  char *mid = (char *) memctx_alloc_large (ctx, 64 * 1024);
+  REQUIRE ((small && mid));
+  CHECK (memctx_owns_ptr (small));
+  CHECK ((memctx_ptr_page (small) & MEMCTX_PAGE_ORDER_MASK) == 2);
+  CHECK ((memctx_ptr_page (mid) & MEMCTX_PAGE_ORDER_MASK) == 4);
+  CHECK (((uintptr_t) mid % (64 * 1024)) == 0);
+  memset (small, 1, 100);
+  memset (mid, 2, 64 * 1024);
+  CHECK (memctx_mem_allocated (ctx, false) == c0 + 3 * MIB + 16 * 1024 + 64 * 1024);
+  CHECK (memctx_server_mem_allocated () == s0 + 3 * MIB + 16 * 1024 + 64 * 1024);
+
+  memctx_free_large (mid);
   memctx_free_large (p);
+  memctx_free_large (small);
   CHECK (memctx_mem_allocated (ctx, false) == c0);
   CHECK (tl_state.mem_allocated == t0);
   CHECK (memctx_server_mem_allocated () == s0);
-  CHECK (ctx->large_head == nullptr);
+  CHECK (ctx->large_blocks == nullptr);
+  CHECK (memctx_ptr_context (&tl_state, p) == nullptr);
   memctx_delete (ctx);
   CHECK (tl_state.live_contexts == 0);
 }
 
-TEST_CASE ("L2 calloc_large and a chunk of no context", "[contract]")
+/* pages of [p, p + bytes) the process has in memory */
+static size_t
+resident_pages (void *p, size_t bytes)
+{
+  std::vector<unsigned char> vec (bytes / 4096);
+  size_t n = 0;
+
+  REQUIRE (mincore (p, bytes, vec.data ()) == 0);
+  for (unsigned char v:vec)
+    {
+      n += (v & 1);
+    }
+  return n;
+}
+
+TEST_CASE ("L2 calloc_large is zeroed, and writes only where it must", "[contract]")
 {
   backend ();
+  flush ();
   MEMCTX *ctx = memctx_create (nullptr, "L2", MEMCTX_ROW, nullptr);
   REQUIRE (ctx != nullptr);
-  unsigned char *z = (unsigned char *) memctx_calloc_large (ctx, 2 * MIB);
+  /* a size no case before this one took: a segment fresh from the system, whose pages read zero as they are --
+   * none of them is written (a large table costs the pages its rows touch) */
+  unsigned char *z = (unsigned char *) memctx_calloc_large (ctx, 2 * MIB + 3 * 4096);
   REQUIRE (z != nullptr);
+  CHECK (resident_pages (z, 2 * MIB + 3 * 4096) == 0);
   size_t nonzero = 0;
-  for (size_t i = 0; i < 2 * MIB; i++)
+  for (size_t i = 0; i < 2 * MIB + 3 * 4096; i++)
     {
       nonzero += (z[i] != 0);
     }
   CHECK (nonzero == 0);
+  memset (z, 0xee, 2 * MIB + 3 * 4096);
   memctx_free_large (z);
 
-  const size_t t0 = tl_state.mem_allocated;
-  void *plain = memctx_alloc_large (nullptr, 100);
-  REQUIRE (plain != nullptr);
-  CHECK (((uintptr_t) plain % MEMCTX_ALIGN) == 0);
-  CHECK (tl_state.mem_allocated == t0);
-  memctx_free_large (plain);
-  CHECK (tl_state.mem_allocated == t0);
+  /* the same segment again, still the server's and full of the bytes above: cleared */
+  unsigned char *z2 = (unsigned char *) memctx_calloc_large (ctx, 2 * MIB + 3 * 4096);
+  CHECK (z2 == z);
+  nonzero = 0;
+  for (size_t i = 0; i < 2 * MIB + 3 * 4096; i++)
+    {
+      nonzero += (z2[i] != 0);
+    }
+  CHECK (nonzero == 0);
+  memctx_free_large (z2);
+
+  /* a block the thread kept, written before: cleared for the bytes asked */
+  unsigned char *b = (unsigned char *) memctx_alloc_large (ctx, 64 * 1024);
+  REQUIRE (b != nullptr);
+  memset (b, 0xdd, 64 * 1024);
+  memctx_free_large (b);
+  unsigned char *b2 = (unsigned char *) memctx_calloc_large (ctx, 60000);
+  CHECK (b2 == b);
+  nonzero = 0;
+  for (size_t i = 0; i < 60000; i++)
+    {
+      nonzero += (b2[i] != 0);
+    }
+  CHECK (nonzero == 0);
+  memctx_free_large (b2);
   memctx_delete (ctx);
 }
 
@@ -984,7 +1045,7 @@ TEST_CASE ("L3 reset and delete free what is left", "[contract]")
   g_seen = -1;
   memctx_reset (row);
   CHECK (g_seen == 0x42);	/* the callback ran before the chunk went */
-  CHECK (row->large_head == nullptr);
+  CHECK (row->large_blocks == nullptr);
   CHECK (memctx_mem_allocated (row, false) == blocks);
   CHECK (!row->reset_slow);
 
@@ -1005,20 +1066,28 @@ TEST_CASE ("L4 debug checks of large chunks", "[contract]")
   REQUIRE (ctx != nullptr);
   int before = g_check_failed.load ();
 
-  /* a small chunk: glibc keeps it in its cache, the header's magic survives the first free */
+  /* freed twice: the block waits in the thread's cache, no context holds it -- refused by its head */
   void *p = memctx_alloc_large (ctx, 256);
   memctx_free_large (p);
+  CHECK (g_check_failed.load () == before);
   memctx_free_large (p);
   CHECK (g_check_failed.load () == before + 1);
-  /* "a double free of a large chunk", or "... no large chunk" where MALLOC_PERTURB_ overwrote the header */
-  CHECK (g_last_check.find ("large chunk") != std::string::npos);
+  CHECK (g_last_check.find ("released its block") != std::string::npos);
 
-  /* a pointer that is no large chunk */
+  /* a pointer that is no chunk of the backend's at all */
   static uint64_t not_a_chunk[16];
   memset (not_a_chunk, 0, sizeof (not_a_chunk));
   memctx_free_large (&not_a_chunk[8]);
   CHECK (g_check_failed.load () == before + 2);
-  CHECK (g_last_check.find ("no large chunk") != std::string::npos);
+  CHECK (g_last_check.find ("no segment holds") != std::string::npos);
+
+  /* an address inside a large chunk: not the chunk */
+  char *in = (char *) memctx_alloc_large (ctx, 64 * 1024);
+  memctx_free_large (in + 4096);
+  CHECK (g_check_failed.load () == before + 3);
+  CHECK (g_last_check.find ("inside a large chunk") != std::string::npos);
+  memctx_free_large (in);
+  CHECK (g_check_failed.load () == before + 3);
 
   /* another thread's chunk: refused, left linked */
   void *q = memctx_alloc_large (ctx, 4096);
@@ -1027,10 +1096,11 @@ TEST_CASE ("L4 debug checks of large chunks", "[contract]")
     memctx_free_large (q);
   });
   t.join ();
-  CHECK (g_check_failed.load () == before + 3);
-  CHECK (ctx->large_head != nullptr);
+  CHECK (g_check_failed.load () == before + 4);
+  CHECK (g_last_check.find ("does not own") != std::string::npos);
+  CHECK (ctx->large_blocks != nullptr);
   memctx_free_large (q);
-  CHECK (ctx->large_head == nullptr);
+  CHECK (ctx->large_blocks == nullptr);
   memctx_delete (ctx);
 }
 #endif

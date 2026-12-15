@@ -29,6 +29,10 @@
  *   mixed           random 80% 16..256 B, 15% 1..64 KiB, 5% 1..4 MiB, a window of 256 live pointers
  *   row_reset       per row 17 allocs (8..64 B and one 200 B string): lea frees each, memctx resets a ROW context
  *   row_free_each   the same rows, memctx frees each into a GENERAL context
+ *   rt_pair_<size>  (B5) one size at a time, taken and released (a byte written, not the whole value): what one
+ *                   request of that size costs the allocator alone -- a size class below 16 KiB, a block of its own
+ *                   above; rt_scatter: 4,096 values of 2 KiB live over many blocks, released and taken again in
+ *                   random order -- every release lands in another block than the one before it
  *   rt_*            (B4) the same patterns with the releases routed as db_private_free () routes them: one lookup of
  *                   what the address is, then the inline free -- the hot path of the server; the others release
  *                   through memctx_free (), the out of line entry
@@ -610,6 +614,61 @@ TEST_CASE ("B3 mixed and rows", "[bench]")
   report ("mixed", p_mixed);
   report ("row_reset", rows, MEMCTX_ROW);
   report ("row_free_each", rows, MEMCTX_GENERAL);
+  CHECK (tl_state.live_contexts == 0);
+}
+
+template <size_t SIZE>
+static double
+p_pair_of (alloc_if & a)
+{
+  const int n = 200000;
+  double t0 = now_ns ();
+  for (int i = 0; i < n; i++)
+    {
+      char *p = (char *) a.alloc (SIZE);
+      p[0] = (char) i;
+      a.release (p);
+    }
+  return (now_ns () - t0) / n;
+}
+
+static double
+p_scatter (alloc_if & a)
+{
+  const int n = 200000, live_n = 4096;
+  static void *live[4096];
+  g_rng = 4242;
+  for (int s = 0; s < live_n; s++)
+    {
+      live[s] = a.alloc (2000);
+    }
+  double t0 = now_ns ();
+  for (int i = 0; i < n; i++)
+    {
+      int slot = (int) (rnd () % live_n);
+      a.release (live[slot]);
+      live[slot] = a.alloc (2000);
+      ((char *) live[slot])[0] = 1;
+    }
+  double t1 = now_ns ();
+  for (int s = 0; s < live_n; s++)
+    {
+      a.release (live[s]);
+    }
+  return (t1 - t0) / n;
+}
+
+TEST_CASE ("B5 one size at a time", "[bench]")
+{
+  backend ();
+  report_routed ("rt_pair_1k", p_pair_of<1024>);
+  report_routed ("rt_pair_8k", p_pair_of<8192>);
+  report_routed ("rt_pair_16k", p_pair_of<16384>);
+  report_routed ("rt_pair_32k", p_pair_of<32768>);
+  report_routed ("rt_pair_64k", p_pair_of<65536>);
+  report_routed ("rt_pair_256k", p_pair_of<262144>);
+  report_routed ("rt_pair_1m", p_pair_of<1048576>);
+  report_routed ("rt_scatter", p_scatter);
   CHECK (tl_state.live_contexts == 0);
 }
 

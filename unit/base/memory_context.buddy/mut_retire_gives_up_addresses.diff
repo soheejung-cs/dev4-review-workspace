@@ -1,0 +1,12 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -1979,7 +1979,8 @@
+ 	    {
+ 	      memctx_segment_retire_end (retiring[i]);
+ 	    }
+-	  while (nunmap < MEMCTX_POOL_BATCH && (seg = memctx_segment_over_cap ()) != NULL)
++	  while (nunmap < MEMCTX_POOL_BATCH
++		 && ((seg = memctx_Pool.retired_first[0]) != NULL || (seg = memctx_segment_over_cap ()) != NULL))
+ 	    {
+ 	      unmap_base[nunmap] = seg->base;
+ 	      unmap_bytes[nunmap] = seg->npages << MEMCTX_PAGE_SHIFT;

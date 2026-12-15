@@ -33,18 +33,63 @@ memctx_hook_server_cached_raw (void)
 }
 
 int
-memctx_hook_retired_units (void)
+memctx_hook_spare_units (void)
 {
   const MEMCTX_UNIT *unit;
   int n = 0;
 
   pthread_mutex_lock (&memctx_Backend_lock);
-  for (unit = memctx_Pool.retired_units; unit != NULL; unit = unit->next_retired)
+  for (unit = memctx_Pool.spare_units; unit != NULL; unit = unit->next_spare)
     {
       n++;
     }
   pthread_mutex_unlock (&memctx_Backend_lock);
   return n;
+}
+
+/* retired segments of a kind now: all of them, or the dedicated ones only */
+int
+memctx_hook_retired_count (int kind, bool dedicated_only)
+{
+  const MEMCTX_SEGMENT *seg;
+  int n = 0;
+
+  pthread_mutex_lock (&memctx_Backend_lock);
+  for (seg = memctx_Pool.retired_first[kind - 1]; seg != NULL; seg = seg->next)
+    {
+      n += (!dedicated_only || seg->dedicated);
+    }
+  pthread_mutex_unlock (&memctx_Backend_lock);
+  return n;
+}
+
+int
+memctx_hook_retired_dedicated_max (void)
+{
+  return MEMCTX_RETIRED_DEDICATED_MAX;
+}
+
+/* as if the server's purge task ran (1) or not (0): what memctx_thread_trim () looks at */
+void
+memctx_hook_set_purge_task (int on)
+{
+  MEMCTX_ATOMIC_STORE (&memctx_Purge_task_on, on);
+}
+
+/* blocks the test took from the pool itself are in no thread's count: what a purge took off the server's for them */
+void
+memctx_hook_server_cached_add (INT64 bytes)
+{
+  ATOMIC_INC_64 (&memctx_Server_cached.value, bytes);
+}
+
+/* the segment an address lies in, to tell segments apart (never followed) */
+const void *
+memctx_hook_segment_of (const void *ptr)
+{
+  const MEMCTX_UNIT *unit = memctx_unit_of (ptr);
+
+  return (unit != NULL) ? unit->seg : NULL;
 }
 
 /* where a head's block starts, and the head of a block the caller holds */
@@ -63,23 +108,28 @@ memctx_hook_head_addr (const MEMCTX_HEAD * head)
  *   - a free block is on the list of its kind, state and order, and the lists hold nothing else (counts agree, the
  *     links are consistent both ways)
  *   - the page map leads from every 1 MiB of a segment to its unit, whose base is that address
- *   - the counters agree with the tables: a segment's free pages, the pool's free and resident pages, mapped pages
+ *   - a dedicated segment nobody holds says so in its first page; a retired segment is on the retired list of its
+ *     kind (linked both ways, the last one known), every page of its own units says DEAD with its kind's bit, and
+ *     the page map still leads to those units
+ *   - the counters agree with the tables: a segment's free pages, the pool's free, resident, mapped and retired
+ *     pages, the retired dedicated segments of each kind (mapped pages only while no context holds a dedicated
+ *     segment: a held one is on no list)
  */
 const char *
 memctx_hook_pool_check (void)
 {
   const char *bad = NULL;
-  size_t free_pages = 0, resident = 0, mapped = 0;
+  size_t free_pages = 0, resident = 0, mapped = 0, retired = 0;
   int counted[MEMCTX_CACHE_KINDS][MEMCTX_FREE_LISTS][MEMCTX_MAX_ORDER + 1];
   const MEMCTX_SEGMENT *seg;
-  int k, list, order;
+  int k, list, order, dedicated_free = 0;
 
   memset (counted, 0, sizeof (counted));
   pthread_mutex_lock (&memctx_Backend_lock);
 #define BAD(msg) do { bad = (msg); goto done; } while (0)
   for (seg = memctx_Pool.segments; seg != NULL; seg = seg->next)
     {
-      size_t seg_free = 0, u;
+      size_t seg_free = 0, seg_resident = 0, u;
 
       mapped += seg->npages;
       if (seg->next != NULL && seg->next->prev != seg)
@@ -90,24 +140,13 @@ memctx_hook_pool_check (void)
 	{
 	  BAD ("segment not aligned to 1 MiB");
 	}
-      if (seg->dedicated)
+      if (seg->dedicated || seg->state != MEMCTX_SEGMENT_MAPPED)
 	{
-	  const MEMCTX_UNIT *first = memctx_unit_of (seg->base);
-	  const int want = (seg->dedicated_free ? MEMCTX_PAGE_FREE : MEMCTX_PAGE_HEAD) | MEMCTX_ORDER_DEDICATED;
-
-	  if (first == NULL || first->base != (uintptr_t) seg->base || first->seg != seg)
-	    {
-	      BAD ("dedicated segment's first unit");
-	    }
-	  if (memctx_page_get (first, 0) != want)
-	    {
-	      BAD ("dedicated segment's first page");
-	    }
-	  if (seg->dedicated_free && !seg->dedicated_gone)
-	    {
-	      resident += seg->npages;
-	    }
-	  continue;
+	  BAD ("a segment on the list of mapped buddy segments that is not one");
+	}
+      if (seg->next != NULL && seg->next->base >= seg->base)
+	{
+	  BAD ("mapped buddy segments not from the highest address down");
 	}
       if (seg->npages % MEMCTX_UNIT_PAGES != 0)
 	{
@@ -199,6 +238,7 @@ memctx_hook_pool_check (void)
 		    }
 		  counted[seg->kind - 1][memctx_free_list_of (state)][o]++;
 		  seg_free += n;
+		  seg_resident += kept;
 		  resident += kept;
 		}
 	      else
@@ -212,7 +252,102 @@ memctx_hook_pool_check (void)
 	{
 	  BAD ("segment free pages");
 	}
+      if (seg_resident != seg->resident_pages)
+	{
+	  BAD ("segment resident pages");
+	}
       free_pages += seg_free;
+    }
+  for (seg = memctx_Pool.dedicated_free; seg != NULL; seg = seg->next)
+    {
+      const MEMCTX_UNIT *first = memctx_unit_of (seg->base);
+
+      if (!seg->dedicated || !seg->dedicated_free || seg->state != MEMCTX_SEGMENT_MAPPED)
+	{
+	  BAD ("a segment on the list of free dedicated segments that is not one");
+	}
+      if (seg->next != NULL && seg->next->prev != seg)
+	{
+	  BAD ("free dedicated list links");
+	}
+      if (first == NULL || first->base != (uintptr_t) seg->base || first->seg != seg)
+	{
+	  BAD ("dedicated segment's first unit");
+	}
+      if (memctx_page_get (first, 0) != (MEMCTX_PAGE_FREE | MEMCTX_ORDER_DEDICATED))
+	{
+	  BAD ("dedicated segment's first page");
+	}
+      mapped += seg->npages;
+      resident += seg->npages;
+      dedicated_free++;
+    }
+  for (k = 0; k < MEMCTX_CACHE_KINDS; k++)
+    {
+      const MEMCTX_SEGMENT *prev = NULL;
+      int dedicated = 0;
+
+      for (seg = memctx_Pool.retired_first[k]; seg != NULL; prev = seg, seg = seg->next)
+	{
+	  const size_t nunits = (seg->npages + MEMCTX_UNIT_PAGES - 1) / MEMCTX_UNIT_PAGES;
+	  const int row = (k + 1 == MEMCTX_ROW) ? MEMCTX_PAGE_ROW : 0;
+	  size_t u;
+
+	  if (seg->state != MEMCTX_SEGMENT_RETIRED || seg->kind != k + 1 || seg->prev != prev || seg->dedicated_free)
+	    {
+	      BAD ("retired list");
+	    }
+	  for (u = 0; u < nunits; u++)
+	    {
+	      const char *addr = seg->base + (u << MEMCTX_UNIT_SHIFT);
+	      const MEMCTX_UNIT *unit = memctx_unit_of (addr);
+	      const int npages = (u == nunits - 1 && seg->npages % MEMCTX_UNIT_PAGES != 0)
+		? (int) (seg->npages % MEMCTX_UNIT_PAGES) : MEMCTX_UNIT_PAGES;
+	      int i;
+
+	      if (unit == NULL)
+		{
+		  BAD ("page map lost a retired segment's unit");
+		}
+	      if (unit == memctx_Pool.inside[k])
+		{
+		  continue;
+		}
+	      if (unit->seg != seg || ((!seg->dedicated || u == 0) && unit->base != (uintptr_t) addr))
+		{
+		  BAD ("retired segment's unit");
+		}
+	      for (i = 0; i < MEMCTX_UNIT_PAGES; i++)
+		{
+		  if (unit->page[i] != ((i < npages) ? (MEMCTX_PAGE_DEAD | row) : MEMCTX_PAGE_NONE))
+		    {
+		      BAD ("a page of a retired segment that does not say so");
+		    }
+		}
+	      if (unit->head[0].owner != NULL)
+		{
+		  BAD ("retired segment's head names somebody");
+		}
+	    }
+	  retired += seg->npages;
+	  dedicated += seg->dedicated;
+	}
+      if (memctx_Pool.retired_last[k] != prev)
+	{
+	  BAD ("retired list's last");
+	}
+      if (dedicated != memctx_Pool.retired_dedicated[k])
+	{
+	  BAD ("retired dedicated count");
+	}
+      if (k + 1 == MEMCTX_GENERAL && dedicated > MEMCTX_RETIRED_DEDICATED_MAX)
+	{
+	  BAD ("more retired dedicated segments than the backend keeps");
+	}
+    }
+  if (retired != memctx_Pool.retired_pages)
+    {
+      BAD ("pool retired pages");
     }
   for (k = 0; k < MEMCTX_CACHE_KINDS; k++)
     {
@@ -246,7 +381,13 @@ memctx_hook_pool_check (void)
     {
       BAD ("pool resident pages");
     }
-  if (mapped != memctx_Pool.mapped_pages)
+  if (memctx_Pool.resident_low > memctx_Pool.resident_pages)
+    {
+      BAD ("the period's least resident pages above what is resident now");
+    }
+  if (dedicated_free > memctx_Pool.dedicated_segments
+      || (dedicated_free == memctx_Pool.dedicated_segments && mapped != memctx_Pool.mapped_pages)
+      || mapped > memctx_Pool.mapped_pages)
     {
       BAD ("pool mapped pages");
     }

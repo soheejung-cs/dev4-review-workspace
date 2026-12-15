@@ -156,7 +156,10 @@ TEST_CASE ("Q1 a bracket makes the request context the base, its end resets it",
     }
   void *large = memctx_alloc (tl_state.current, 200 * 1024);
   REQUIRE (large != nullptr);
-  CHECK (header_of (large)->epoch == epoch1);
+  /* a large chunk is its whole block: no header before it, live while the block is held */
+  CHECK (memctx_ptr_context (&tl_state, large) == req);
+  CHECK ((memctx_ptr_page (large) & MEMCTX_PAGE_ORDER_MASK) == 6);
+  CHECK (((uintptr_t) large & (256 * 1024 - 1)) == 0);
   CHECK (memctx_mem_allocated (req, false) > MEMCTX_ORDER_BYTES (MEMCTX_MIN_ORDER));
   /* a freed chunk goes to the free list (the owner, the epoch) */
   CHECK (memctx_free_checked (&tl_state, ptrs[0]));

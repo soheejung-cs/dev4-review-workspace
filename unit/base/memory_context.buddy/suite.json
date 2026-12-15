@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 PR#9229 재설계 — 할당기 백엔드(세그먼트·페이지 맵·버디·블록 밖 메타데이터) 계약: B1 쪼개기·합치기·상주 블록 우선, B2 무작위 받기/놓기 20,000회 불변조건(유닛을 블록이 빈틈없이 덮음·같은 차수의 빈 짝 없음·리스트와 카운터 일치)·전부 놓으면 유닛마다 한 블록, B3 세그먼트 1→64 MiB 증가·ROW 세그먼트는 munmap 안 함, B4 빈 GENERAL 세그먼트 munmap(하나는 남김)·사라진 세그먼트 주소는 우리 것 아님·유닛 재사용, B5 전용 세그먼트(페이지 단위 올림·끝 페이지까지만 우리 것·같은 크기 재사용·trim 이 munmap), B6 페이지 맵 조회(우리 것 아님·머리·안쪽·빈·반환됨·48비트 밖), B7 늦은 free 는 주소를 읽지 않음(PROT_NONE 으로 막고 free: 스레드 캐시의 블록·풀로 간 블록·병합 뒤 다시 잡힌 블록·다른 스레드가 쥔 블록·munmap 된 세그먼트, 모두 거절+집계 / ROW 는 무동작·무집계), B8 스레드 캐시 상한·초과분은 큰 것부터 절반까지 풀로, B9 컨텍스트 블록 8 KiB→2배→1 MiB·reset 뒤 다시·요청이 크면 그 차수, B10 1 MiB 초과 블록은 컨텍스트를 거쳐 전용 세그먼트, B11 스레드 4 + 늦은 free 스레드 + trim 스레드, B12 서버 카운터 두 개(컨텍스트가 쥔 것 / 컨텍스트 밖에서 아직 서버 것) 보존, B13 스레드의 '마지막 블록' 지름길(긴 길을 지난 free 가 세우고 같은 블록의 다음 free 가 쓰며, 블록을 놓는 순간 잊음 — 그 뒤의 늦은 free 는 표로 거절·ROW 세그먼트 지름길은 잊을 필요 없음)",
+ "name": "CBRD-28848 PR#9229 재설계 — 할당기 백엔드(세그먼트·페이지 맵·버디·블록 밖 메타데이터) 계약: B1 쪼개기·합치기·상주 블록 우선, B2 무작위 받기/놓기 20,000회 불변조건(유닛을 블록이 빈틈없이 덮음·같은 차수의 빈 짝 없음·리스트와 카운터 일치)·전부 놓으면 유닛마다 한 블록, B3 세그먼트 1→64 MiB 증가·ROW 세그먼트는 munmap 안 함, B4 빈 GENERAL 세그먼트 munmap(하나는 남김)·사라진 세그먼트 주소는 우리 것 아님·유닛 재사용, B5 전용 세그먼트(페이지 단위 올림·끝 페이지까지만 우리 것·같은 크기 재사용·trim 이 munmap), B6 페이지 맵 조회(우리 것 아님·머리·안쪽·빈·반환됨·48비트 밖), B7 늦은 free 는 주소를 읽지 않음(PROT_NONE 으로 막고 free: 스레드 캐시의 블록·풀로 간 블록·병합 뒤 다시 잡힌 블록·다른 스레드가 쥔 블록·munmap 된 세그먼트, 모두 거절+집계 / ROW 는 무동작·무집계), B8 스레드 캐시 상한·초과분은 큰 것부터 절반까지 풀로, B9 컨텍스트 블록 8 KiB→2배→1 MiB·reset 뒤 다시·요청이 크면 그 차수, B10 1 MiB 초과 블록은 컨텍스트를 거쳐 전용 세그먼트, B11 스레드 4 + 늦은 free 스레드 + trim 스레드, B12 서버 카운터 두 개(컨텍스트가 쥔 것 / 컨텍스트 밖에서 아직 서버 것) 보존, B13 스레드의 '마지막 블록' 지름길(긴 길을 지난 free 가 세우고 같은 블록의 다음 free 가 쓰며, 블록을 놓는 순간 잊음 — 그 뒤의 늦은 free 는 표로 거절·ROW 세그먼트 지름길은 잊을 필요 없음) · [2단계 2026-12-16] B3·B4·B5·B7 은퇴(munmap 대신 주소 유지: 페이지 DEAD·PROT_NONE·늦은 free 는 거절·집계하고 private 힙으로 가지 않음·같은 크기 요청이 다시 매핑), B10 큰 청크는 블록 전체(1 MiB → 1 MiB 블록, 초과는 꼭 그 페이지 수의 전용 세그먼트, bypass 0), B14 은퇴 전용 세그먼트 상한 64(넘으면 오래된 것부터 munmap — 그 주소의 늦은 free 는 한계대로 FOREIGN, ROW 는 전부 남음), B15 반환 데몬의 주기 규칙(오르내리는 풀 반환 0·한 주기 내내 안 쓰인 양만·잉여보다 큰 블록은 남김·주소 높은 세그먼트부터·전용 세그먼트 같은 규칙·서버 카운터), B16 데몬이 돌면 스레드는 반환 안 함(없으면 16 MiB 까지 trim)·주기 하한 1초·간격 0, B17 [defect] 큰 청크가 쓰던 블록을 작은 청크용으로 다시 쥔 뒤의 늦은 free 는 블록 앞을 읽지 않고 거절(자기 리뷰에서 찾음, c6d0c8e3a 에서 수정)",
  "file": "src/base/memory_context.c",
  "mode": "server",
  "seams": [
@@ -15,14 +15,17 @@
   "memctx_pool_get",
   "memctx_pool_trim",
   "memctx_buddy_free",
-  "memctx_ptr_context"
+  "memctx_ptr_context",
+  "memctx_pool_purge_period",
+  "memctx_segment_retire_begin",
+  "memctx_large_alloc"
  ],
  "watch": [
   "src/base/memory_context.h",
   "src/base/memory_alloc.c"
  ],
  "fakes": "memctx_get_thread_state(thread_local MEMCTX_THREAD), memctx_check_failed(횟수만), memctx_debug_log_bypass·memctx_log_refusal(로그 없음). 그 밖은 실코드 — mmap/munmap/madvise/mprotect 도 실제 시스템 호출. hooks.cpp: 풀 불변조건 검사기(memctx_hook_pool_check — 풀 락 아래에서 세그먼트·유닛·페이지 바이트·빈 리스트·카운터를 대조), 리스트 길이, 스레드 캐시 상한 설정, 은퇴 유닛 수, 서버 카운터 원값.",
- "note": "프로세스 하나에서 풀을 공유하므로 케이스 순서에 의존한다(B1 은 세그먼트 0개에서 시작). 테스트가 memctx_pool_get/put/trim 을 직접 부르면 서버 카운터(memctx_Server_cached)는 따라가지 않는다 — 집계는 호출자(memctx_block_get/put·memctx_thread_trim_slow) 몫이라 B12 는 차이가 일정함을 본다. B7 은 폴트가 나면 프로세스가 죽는 것으로 실패한다(읽지 않음의 증거는 PROT_NONE 아래에서 free 가 돌아오는 것). debug 빌드에서는 거절된 free 마다 memctx_check_failed(seam)가 불린다.",
+ "note": "[2026-12-16] 엔진 17916abad 이상에만 적용(B17 은 c6d0c8e3a 부터 PASS)(requires 의 memctx_pool_purge_period·memctx_segment_retire_begin·memctx_large_alloc). 훅: memctx_hook_spare_units(옛 retired_units)·memctx_hook_retired_count·memctx_hook_set_purge_task·memctx_hook_server_cached_add·memctx_hook_segment_of, memctx_hook_pool_check 는 은퇴 리스트·세그먼트 주소 내림차순·세그먼트별 상주 수·저수위 ≤ 상주까지 본다. B11 은 trim 스레드 옆에 주기 스레드(memctx_pool_purge_period)를 하나 더 돌린다. readable() 은 pipe 에 write 해 주소가 읽히는지 폴트 없이 묻는다. 프로세스 하나에서 풀을 공유하므로 케이스 순서에 의존한다(B1 은 세그먼트 0개에서 시작). 테스트가 memctx_pool_get/put/trim 을 직접 부르면 서버 카운터(memctx_Server_cached)는 따라가지 않는다 — 집계는 호출자(memctx_block_get/put·memctx_thread_trim_slow) 몫이라 B12 는 차이가 일정함을 본다. B7 은 폴트가 나면 프로세스가 죽는 것으로 실패한다(읽지 않음의 증거는 PROT_NONE 아래에서 free 가 돌아오는 것). debug 빌드에서는 거절된 free 마다 memctx_check_failed(seam)가 불린다.",
  "origin": {
   "jira": "CBRD-28848",
   "finding": "PR#9229 리뷰(xmilex) 표 1·2·4·5·14항, 인라인 r4924474575·r4924474585·r4924474590·r4924474646·r4924474659·r4924474677 대응 재설계의 구현 계약 suite",
@@ -31,13 +34,22 @@
   "verified": [
    "8933f977c(CBRD-28848-be) release 13/13 · debug 13/13 PASS",
    "5e334bb84(커밋 1, 백엔드 코어만 — 컨텍스트 미연결): B1·B2 를 잘라낸 사본으로 release·debug PASS(나머지 케이스는 커밋 2 의 API 가 필요)",
-   "8933f977c + 변이(release): mut_no_merge → 9건 FAIL(B1·B2·B4·B7·B8·B10 …), mut_no_forget → B13 에서 SIGSEGV(rc=-11), mut_owner_kept → B7 에서 SIGSEGV, mut_unmap_held → B2 에서 SIGSEGV"
+   "8933f977c + 변이(release): mut_no_merge → 9건 FAIL(B1·B2·B4·B7·B8·B10 …), mut_no_forget → B13 에서 SIGSEGV(rc=-11), mut_owner_kept → B7 에서 SIGSEGV, mut_unmap_held → B2 에서 SIGSEGV",
+   "c6d0c8e3a(CBRD-28848-pool: 은퇴 2a26dfa52 · 반환 데몬 a51186ead · 큰 청크 17916abad · 헤더 자리 주소 거절 c6d0c8e3a): release 17/17 · debug 17/17 PASS",
+   "c6d0c8e3a + 변이(release): mut_retire_gives_up_addresses → B4·B5·B7·B10·B14·B15 FAIL, mut_low_not_noted → B11~B17 FAIL(저수위가 상주량보다 커져 불변조건 검사기가 잡는다), mut_purge_not_exact → B15 FAIL, mut_thread_trims_beside_task → B16 FAIL, mut_no_retired_cap → B14·B15·B16·B17 FAIL, mut_no_revival → B3·B4 FAIL",
+   "17916abad(수정 전) release: B17 FAIL — 큰 청크의 늦은 free 가 살아 있다고 판정되고(test.cpp memctx_ptr_is_live·memctx_ptr_context), 블록 앞 8바이트가 헤더로 읽혀 free list 에 들어가며, 앞 페이지를 PROT_NONE 으로 두면 SIGSEGV(rc=-11). c6d0c8e3a 에서 PASS"
   ]
  },
  "mutations": {
-  "mut_no_merge.diff": "놓을 때 짝과 병합하지 않기 — B1·B2(불변조건 검사기 'two free buddies')·B4 등 FAIL 기대",
-  "mut_no_forget.diff": "블록을 놓을 때 스레드의 '마지막 블록' 을 잊지 않기 — B13 FAIL(PROT_NONE 아래 free 가 읽어 SIGSEGV, rc=-11) 기대",
-  "mut_owner_kept.diff": "컨텍스트가 블록을 놓을 때 머리의 owner 를 지우지 않기 — B7 FAIL(스레드 캐시의 블록에 대한 늦은 free 가 블록을 읽어 SIGSEGV) 기대",
-  "mut_unmap_held.diff": "trim 이 쥔 블록이 있는 세그먼트도 munmap — B2 FAIL(쥔 블록 접근 SIGSEGV) 기대"
+  "mut_no_merge.diff": "[8933f977c 기준 diff — 17916abad 에는 문맥이 달라 다시 떠야 한다] 놓을 때 짝과 병합하지 않기 — B1·B2(불변조건 검사기 'two free buddies')·B4 등 FAIL 기대",
+  "mut_no_forget.diff": "[8933f977c 기준 diff — 17916abad 에는 문맥이 달라 다시 떠야 한다] 블록을 놓을 때 스레드의 '마지막 블록' 을 잊지 않기 — B13 FAIL(PROT_NONE 아래 free 가 읽어 SIGSEGV, rc=-11) 기대",
+  "mut_owner_kept.diff": "[8933f977c 기준 diff — 17916abad 에는 문맥이 달라 다시 떠야 한다] 컨텍스트가 블록을 놓을 때 머리의 owner 를 지우지 않기 — B7 FAIL(스레드 캐시의 블록에 대한 늦은 free 가 블록을 읽어 SIGSEGV) 기대",
+  "mut_unmap_held.diff": "[8933f977c 기준 diff — 17916abad 에는 문맥이 달라 다시 떠야 한다] trim 이 쥔 블록이 있는 세그먼트도 munmap — B2 FAIL(쥔 블록 접근 SIGSEGV) 기대",
+  "mut_retire_gives_up_addresses.diff": "[17916abad 기준 — c6d0c8e3a 에도 그대로 적용된다] 은퇴한 GENERAL 세그먼트를 곧바로 unpublish+munmap(1단계 판) — B4·B5·B7·B10·B14 FAIL 기대(늦은 free 가 FOREIGN)",
+  "mut_low_not_noted.diff": "[17916abad 기준 — c6d0c8e3a 에도 그대로 적용된다] 블록이 풀을 떠날 때 저수위를 안 고침 — B15 FAIL 기대(오르내리는 풀이 반환)",
+  "mut_purge_not_exact.diff": "[17916abad 기준 — c6d0c8e3a 에도 그대로 적용된다] 데몬의 반환이 마지막 블록을 통째로 — B15 FAIL 기대(잉여보다 큰 블록이 반환됨)",
+  "mut_thread_trims_beside_task.diff": "[17916abad 기준 — c6d0c8e3a 에도 그대로 적용된다] 데몬이 도는데도 스레드가 trim — B16 FAIL 기대",
+  "mut_no_retired_cap.diff": "[17916abad 기준 — c6d0c8e3a 에도 그대로 적용된다] 은퇴 전용 세그먼트 상한 없음 — B14 FAIL 기대",
+  "mut_no_revival.diff": "[17916abad 기준 — c6d0c8e3a 에도 그대로 적용된다] 은퇴한 버디 세그먼트를 다시 쓰지 않고 새 주소 — B3·B4 FAIL 기대"
  }
 }

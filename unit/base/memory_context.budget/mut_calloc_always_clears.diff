@@ -1,0 +1,11 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -4123,7 +4123,7 @@
+     }
+   memctx_large_attach (ctx, head, bytes);
+   p = memctx_head_addr (head);
+-  if (zero && resident != 0)
++  if (zero)
+     {
+       /* some page of it was the server's and holds what was written there last */
+       memset (p, 0, size);

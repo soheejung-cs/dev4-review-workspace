@@ -1,0 +1,11 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -2612,7 +2612,7 @@
+   if (ts->pool_dirty)
+     {
+       ts->pool_dirty = false;
+-      if (MEMCTX_ATOMIC_LOAD (&memctx_Purge_task_on) == 0)
++      if (true || MEMCTX_ATOMIC_LOAD (&memctx_Purge_task_on) == 0)
+ 	{
+ 	  const size_t given = memctx_pool_trim (MEMCTX_POOL_KEEP_BYTES);
+ 

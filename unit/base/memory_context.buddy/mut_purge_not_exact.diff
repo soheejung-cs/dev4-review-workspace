@@ -1,0 +1,11 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -2048,7 +2048,7 @@
+   surplus = memctx_Pool.resident_low << MEMCTX_PAGE_SHIFT;
+   memctx_Pool.resident_low = memctx_Pool.resident_pages;
+   pthread_mutex_unlock (&memctx_Backend_lock);
+-  given = memctx_pool_purge (surplus, true);
++  given = memctx_pool_purge (surplus, false);
+   if (given > 0)
+     {
+       /* whichever thread had put it into the pool: no thread's own count holds it */

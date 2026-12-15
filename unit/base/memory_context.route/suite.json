@@ -36,7 +36,8 @@
    "caf16bbc0 debug 빌드 트리 플래그: R1~R3 3/3 PASS",
    "caf16bbc0 + mut_no_refusal.diff(release): R1·R2 FAIL",
    "807ca9173(memory_alloc.c 는 지금과 같음) + mut_realloc_no_move.diff: R2 FAIL",
-   "8933f977c(재설계 백엔드): release 3/3 · debug 3/3 PASS — 1 MiB 요청은 전용 세그먼트(1 MiB + 1 페이지)"
+   "8933f977c(재설계 백엔드): release 3/3 · debug 3/3 PASS — 1 MiB 요청은 전용 세그먼트(1 MiB + 1 페이지)",
+   "c6d0c8e3a(CBRD-28848-pool: 은퇴 2a26dfa52 · 반환 데몬 a51186ead · 큰 청크 17916abad · 헤더 자리 주소 거절 c6d0c8e3a): release 3/3 · debug 3/3 PASS — 1 MiB 요청은 1 MiB 블록(헤더 없음), realloc 으로 떠난 값의 블록도 1 MiB"
   ]
  }
 }

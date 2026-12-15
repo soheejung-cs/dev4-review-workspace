@@ -1,0 +1,11 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -4111,7 +4111,7 @@
+     {
+       return NULL;
+     }
+-  order = memctx_order_for (size);
++  order = memctx_order_for (size + MEMCTX_GENERAL_DATA_OFFSET + MEMCTX_CHUNK_HEADER_SIZE);
+   if (order < MEMCTX_LARGE_MIN_ORDER)
+     {
+       order = MEMCTX_LARGE_MIN_ORDER;

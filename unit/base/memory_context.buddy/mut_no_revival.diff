@@ -1,0 +1,11 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -1185,7 +1185,7 @@
+   int i, n = 0;
+ 
+   assert (nunits <= (1 << MEMCTX_SEGMENT_MAX_SHIFT));
+-  seg = memctx_segment_find_retired (kind, false, (size_t) nunits * MEMCTX_UNIT_PAGES);
++  seg = NULL;
+   if (seg != NULL && memctx_segment_revive (seg))
+     {
+       for (n = 0; n < nunits; n++)

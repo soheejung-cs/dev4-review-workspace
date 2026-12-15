@@ -1,0 +1,11 @@
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -932,7 +932,7 @@
+ memctx_pool_resident_sub (size_t pages)
+ {
+   memctx_Pool.resident_pages -= pages;
+-  if (memctx_Pool.resident_pages < memctx_Pool.resident_low)
++  if (false && memctx_Pool.resident_pages < memctx_Pool.resident_low)
+     {
+       memctx_Pool.resident_low = memctx_Pool.resident_pages;
+     }
