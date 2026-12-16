@@ -79,3 +79,82 @@ def normalize(rule_ids: Optional[Iterable[str]]) -> List[str]:
             if p and p not in out:
                 out.append(p)
     return out
+
+
+# ---- 등록부 규칙 인용 집계(은퇴 후보) — 반성-및-제안 §2.4·§7-6, 사용자 결정 2026-12-16 Q4 "한번에 해" ----
+# 산출물·프로젝트 문서에서 `#NNN`(세 자리, 뒤에 숫자 없음)을 센다. 보드 카드·이슈 번호 같은 세 자리 잡음이 인용 쪽에 섞이므로
+# '인용 0' 은 하한이다(실제로는 더 적게 인용됐을 수 있다 — 0 이면 확실히 0). 스킬·등록부 자신은 구조상 인용이라 세지 않는다.
+CITE_ROOTS = ('~/dev/utils/harness-out', '~/dev/docs/claude-workspace/projects', '~/dev/docs/claude-workspace/memory',
+              '~/dev/docs/dev4-review-workspace/references/놓친지적-반성.md')
+_CITE_RE = re.compile(r'#(\d{3})(?!\d)')
+_RULE_HEAD = re.compile(r'^\*\*\[자가진화 규칙 #(\d{3})\]\*\*')
+
+
+def registry_rules(path: str) -> dict:
+    """{번호: 상태} — 상태는 '판단 규칙'·'자동화됨'·'자동화 대기'·'은퇴'·'합침'·'대기열 이관'·'?' (규칙 블록의 상태:/기계화: 줄로)."""
+    out, cur = {}, None
+    for l in open(path, encoding='utf-8'):
+        m = _RULE_HEAD.match(l)
+        if m:
+            cur = m.group(1); out[cur] = '?'
+            l = l[m.end():]
+        if cur is None:
+            continue
+        for k in ('은퇴', '합침', '대기열 이관', '자동화됨', '자동화 대기', '판단 규칙'):
+            if k in l and ('상태:' in l or '기계화:' in l) and (out[cur] == '?' or k in ('은퇴', '합침', '대기열 이관')):
+                out[cur] = k
+                break
+        if l.startswith('## ') or l.startswith('---'):
+            cur = None
+    return out
+
+
+def cite_counts(roots=CITE_ROOTS, since_days: int = 90, exts=('.md', '.json', '.jsonl'), max_bytes=2_000_000) -> dict:
+    import os
+    import time
+    cut = time.time() - since_days * 86400
+    cnt = {}
+    for r in roots:
+        r = os.path.expanduser(r)
+        files = [r] if os.path.isfile(r) else [os.path.join(d, f) for d, _, fs in os.walk(r) for f in fs]
+        for p in files:
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if not p.endswith(exts) or st.st_mtime < cut or st.st_size > max_bytes:
+                continue
+            try:
+                txt = open(p, encoding='utf-8', errors='replace').read()
+            except OSError:
+                continue
+            for n in _CITE_RE.findall(txt):
+                cnt[n] = cnt.get(n, 0) + 1
+    return cnt
+
+
+def main(argv=None):
+    import argparse
+    import os
+    ap = argparse.ArgumentParser(description='규칙 ID 도구 — cite: 등록부 규칙의 인용 집계(은퇴 후보)')
+    ap.add_argument('cmd', choices=['cite'])
+    ap.add_argument('--registry', default=os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                                    'references', '자가진화-규칙.md'))
+    ap.add_argument('--since-days', type=int, default=90)
+    ap.add_argument('--roots', default=','.join(CITE_ROOTS))
+    a = ap.parse_args(argv)
+    rules = registry_rules(a.registry)
+    cnt = cite_counts(a.roots.split(','), a.since_days)
+    live = {n: s for n, s in rules.items() if s not in ('은퇴', '합침', '대기열 이관')}
+    zero = sorted(n for n in live if not cnt.get(n))
+    print(f'등록부 규칙 {len(rules)} · 살아 있음 {len(live)} · 최근 {a.since_days}일 인용 0: {len(zero)} (하한 — 세 자리 잡음이 인용 쪽에 섞인다)')
+    by = {}
+    for n in zero:
+        by.setdefault(live[n], []).append('#' + n)
+    for s, ns in sorted(by.items()):
+        print(f'  {s} {len(ns)}: ' + ' '.join(ns))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

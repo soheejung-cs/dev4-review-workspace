@@ -124,3 +124,18 @@ class RuleRowsTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CiteTest(unittest.TestCase):
+    """인용 집계(rule_ids cite) — 상태 읽기와 세 자리 인용 세기."""
+    def test_registry_and_counts(self):
+        d = tempfile.mkdtemp(prefix='cite-')
+        try:
+            reg = os.path.join(d, 'r.md')
+            open(reg, 'w', encoding='utf-8').write('## a\n\n**[자가진화 규칙 #001]** 만약 x\n- 적용: y. 기계화: 판단 규칙.\n\n'
+                                                   '**[자가진화 규칙 #002]** 만약 z\n- 기계화: 자동화됨(tool)\n- **상태: 은퇴**(x)\n')
+            open(os.path.join(d, 'p.md'), 'w', encoding='utf-8').write('#001 과 #0012 와 PR#8375')
+            self.assertEqual(RI.registry_rules(reg), {'001': '판단 규칙', '002': '은퇴'})
+            self.assertEqual(RI.cite_counts([os.path.join(d, 'p.md')]), {'001': 1})   # #0012·PR#8375 는 세 자리가 아니다
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
