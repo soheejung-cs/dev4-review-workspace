@@ -16,7 +16,6 @@ description: 적대적 SQL 차분 테스트 — 같은 SQL 세트를 develop·PR
 - 설치본마다 `databases/` 가 따로다. 값 비교는 설치본별 볼륨으로 충분하지만, **비용·플랜 수치 비교는 `-v` 로 같은 볼륨**을 써야 한다(힙 페이지 수가 다르면 비용이 어긋난다).
 - SA(`csql -S`)는 떠 있는 서버와 충돌한다 → 먼저 `cubrid service stop`. **빌드가 끝나면 goto 가 그 설치본의 demodb 서버를 자동으로 띄운다**(2026-10-07 실측) — 빌드 직후엔 반드시 확인.
 - **SA 재현의 conf 변경은 설치본 conf 편집이 아니라 `CUBRID_CONF_FILE=<사본>` + `CUBRID_DATABASES=<스크래치>`** 로(`;get` 으로 확인) — 설치본을 공유하는 JOB·CTP 와 부딪히지 않는다(배운것 PR#8196 16번). `modes.sh` 도 이 방식이다 — 모드마다 conf 사본을 `CUBRID_CONF_FILE` 로 넘기고 `;get` 으로 적용을 확인한다(설치본 conf 무편집, H-39). `difftest.sh -D <스크래치 databases>` 면 떠 있는 서버(다른 DB)와도 부딪히지 않는다.
-- csql 은 cwd 에 `csql.err` 를 남긴다 — 세트·출력은 스크래치패드나 `projects/<이슈>/repro/` 에서.
 
 ## 1. 공격 축 — 한 세트에 하나씩, 실행 순서를 바꿔 가며
 | 축 | 어떻게 | 판정 신호(무엇이 보이면 걸린 것인가) |
@@ -66,7 +65,7 @@ description: 적대적 SQL 차분 테스트 — 같은 SQL 세트를 develop·PR
 - 바인드 수 불일치는 조용히 다른 오류로 보인다 — 생성기가 `?` 를 세게 한다.
 - 결과 블록 비교는 **라인 번호를 정규화**하면 매핑이 깨진다 — 문장별 비교는 "Result … Line N" 헤더 기준으로 블록을 잘라 쌍으로 비교한다.
 - `grep -n 패턴 $f` 에서 `$f` 가 비면 stdin 을 기다리며 **영원히 멈춘다**(백그라운드 태스크가 그렇게 죽었다).
-- `pgrep -f` 금지(자기 명령줄에 매칭). 서버 생존은 `pgrep -x cub_server` + `/proc/<pid>/exe` 로 어느 설치본인지 본다.
+- 서버 생존은 `pgrep -x cub_server` + `/proc/<pid>/exe` 로 어느 설치본인지 본다.
 - 공유 표에 누적하는 DML 은 동시 vs 단독 비교에서 그 블록을 뺀다. 세션마다 키 범위를 다르게.
 - 모드 적용 여부는 출력으로 확인한다(`paramdump` 에 안 나오는 파라미터가 있다). `compat_numeric_division_scale` 은 deprecated.
 - develop 의 재사용 결함 때문에 **단독 실행도 앞 문장 순서에 오염**된다 — "첫 실행이 다르다" 가 보이면 새 PREPARE 로 리터럴 대조부터.

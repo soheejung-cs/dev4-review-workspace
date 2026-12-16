@@ -9,7 +9,7 @@ description: 구현 하네스 — `/harness-implement <CBRD-n>`. 심볼·키워�
 
 ## 하지 않는 것 (먼저 읽는다)
 - **plan 승인 전 코드 수정.** plan 밖 함수 수정(필요하면 plan 을 고쳐 다시 승인). 팩 밖 저장소 탐색으로 설계를 바꾸기(팩을 넓혀서 한다).
-- **요청 없는 빌드·CTP·벤치.** 벤치 DB 에서 재현. `git stash -u`. 엔진 리포에 설계문서 커밋.
+- **요청 없는 빌드·CTP·벤치.** 벤치 DB 에서 재현. 엔진 리포에 설계문서 커밋.
 - **자기 리뷰 없이 ready PR.**
 - 성능 작업에서: 프로파일 없이 원인 추측(시간 지도 먼저), 할당기·래치를 "빠르게" 하려는 시도(횟수와 수명 구조 먼저), 병렬 플랜에 직렬 단계 추가, 거시 벤치 합계만으로 판정, 위험 종류가 다른 변경을 이득이 작은데 한 PR 에 붙이기.
 
@@ -77,7 +77,7 @@ python3 -m tools.harness.implement_gate --plan <out>/plan.json [--base HEAD|upst
    성능 PR 에 다른 DB 대비 측정이 있으면 그 수치는 **PR 본문의 절 하나**(`(머지 메시지에 넣지 않음)` 표시)에만 쓴다 — 코드 주석·커밋 메시지·머지 메시지·코멘트·답글에는 쓰지 않는다(사용자 지시 2026-10-27, 정본 claude-workspace `claude-workspace/hooks/참조DB-표기.md`, guard 규칙 9·10 이 막는다).
 2. **`/harness-review <내 PR>`** 을 그대로 돈다. 🟡 이상이 나오면 게시하지 말고 고쳐 S4 부터(상한 2회). 자기 리뷰의 finding 은 PR 본문 Remarks 에 "자기 리뷰에서 걸러낸 것" 으로 한 줄 남긴다(무엇을 고쳤나). push 전엔 `python3 -m tools.harness.run full --pr <PR> --sha <로컬 rev> --base <머지 커밋>` 으로 **미push 커밋만의 팩**을 만들어 자기 리뷰한다(2026-09-30). 게이트는 `--commits base..head` 로 커밋마다 컴파일까지.
    기존 PR 이면 draft 전환·리뷰어 지정을 건드리지 않는다. 답글 초안(스레드별)·PR 본문 갱신분·resolve 요청은 `projects/CBRD-n/리뷰대응-YYYYMMDD/` 에 두고 **게시는 사용자 승인 후**(`review-response`).
-3. 사용자 승인 후 draft 해제 — claude-workspace `tools/pr_ready.py <PR>`(dry-run → `--apply`)로 엔진 PR 과 바뀐 파일이 있는 TC PR 을 함께, 리뷰어·assignee 까지(정본 claude-workspace `skills/cubrid-pr/PR브랜치-규칙.md` §3 「draft 해제」, 2026-11-18). **해제 뒤 봇 리뷰를 기다려 대응한다**(사용자 지시 2026-12-04, 등록부 #197): claude-workspace `tools/bot_review_wait.py <PR> --with-tc`(백그라운드, 기본 20분 — greptile 요약·Codex `code_review` completed 까지)를 돌리고, 찍힌 봇 스레드마다 `review-response` 규약(결함 주장은 재현 → 수정 → 검증 → push → 답글 → 봇 스레드 resolve, 재현되지 않으면 근거와 함께 답글·resolve)으로 대응한 **뒤에** 세 브랜치 동기화·`run_all.py` — 봇 대응 push 가 먼저 단 런을 취소하지 않게. TC PR(`tc/pr-<n>`) 은 Merge Gate 순서(TC 먼저) — 엔진 PR 이 CI·머지 조건을 다 갖춘 뒤 TC PR 을 머지하고 엔진 PR 을 곧바로 이어서(룰북 「The PR」). 바꿀 TC 가 없는 리포의 Draft TC PR 은 **닫지 않고, 결정 요청·남은 일에도 넣지 않는다** — 사용자가 머지할 때 닫는다(사용자 지시 2026-11-10; 메모리 PR브랜치-규칙 §5; 2026-11-03 .50 PR#8378 에서 에이전트가 private-ex #4710 을 닫았다가 사용자 계정이 다시 열었다).
+3. 사용자 승인 후 draft 해제 — claude-workspace `tools/pr_ready.py <PR>`(dry-run → `--apply`)로 엔진 PR 과 바뀐 파일이 있는 TC PR 을 함께, 리뷰어·assignee 까지(정본 claude-workspace `skills/cubrid-pr/PR브랜치-규칙.md` §3 「draft 해제」, 2026-11-18). **해제 뒤 봇 리뷰를 기다려 대응한다**(사용자 지시 2026-12-04, 등록부 #197): claude-workspace `tools/bot_review_wait.py <PR> --with-tc`(백그라운드, 기본 20분 — greptile 요약·Codex `code_review` completed 까지)를 돌리고, 찍힌 봇 스레드마다 `review-response` 규약(결함 주장은 재현 → 수정 → 검증 → push → 답글 → 봇 스레드 resolve, 재현되지 않으면 근거와 함께 답글·resolve)으로 대응한 **뒤에** `run_all.py`(develop 과 충돌하면 그 브랜치만 먼저 맞춘다 — 2026-12-16 부터 CI 가 develop 을 합쳐 시험) — 봇 대응 push 가 먼저 단 런을 취소하지 않게. **머지는 엔진 PR 만 한다** — 엔진 PR 이 머지되면 봇이 TC PR(`tc/pr-<n>`)을 곧바로 머지한다(QA 공지 CUBRIDQA-1741, 2026-12-16 부터; 그 전의 "TC 먼저 머지하고 엔진 PR 을 곧바로" 는 대체됨). TC PR 을 머지·close 하지 않고, `tc/pr-<n>` 을 지우거나 force-push 하지 않으며, 낸 TC 변경을 빼려면 revert 커밋을 push 한다. TC PR 이 TC develop 과 충돌하면 엔진 PR 이 막힌다 — 「TC Merge Gate — Merge Blocked」 댓글대로(정본 PR브랜치-규칙 §5). 바꿀 TC 가 없는 리포의 Draft TC PR 은 **닫지 않고, 결정 요청·남은 일에도 넣지 않는다** — 사용자가 머지할 때 닫는다(사용자 지시 2026-11-10; 2026-12-16 부터 봇이 닫는다; 메모리 PR브랜치-규칙 §5; 2026-11-03 .50 PR#8378 에서 에이전트가 private-ex #4710 을 닫았다가 사용자 계정이 다시 열었다).
 4. 기록: `record`(세션기록·staging 미수정 표기) + `agent-board`(카드 `[CBRD-n/PR#m]` 제목 갱신·worklog). 머지되면 `post-merge`.
 5. **자가진화 루프** — `/self-evolution <PR>`(2026-10-23 사용자 지시, #161): 자기 리뷰 지적·검증 중 데인 것을 `references/자가진화-규칙.md` 의 `[자가진화 규칙 #NNN]` 으로, 기계로 막을 수 있는 것은 `claude-workspace/하네스-패치-대기열.md` 의 H-NN 으로. 최종 보고는 그 스킬의 출력 구조([기술 분석 및 라인/함수 단위 개선안] / [회고 및 자가진화 리포트]).
 
@@ -195,4 +195,4 @@ python3 -m tools.harness.implement_gate --plan <out>/plan.json [--base HEAD|upst
 
 ## 여러 에이전트로 쪼갤 때
 **수집(팩 만들기·심볼 조회·로그 읽기)은 낮추고, plan 판정·자기 리뷰·게이트 해석은 유지**한다 —
-[`harness/모델-선택.md`](../../harness/모델-선택.md). 띄울지의 기본값은 `harness-review` 「서브에이전트 구성」(메인 세션이 Opus 면 사슬, 그 밖은 단일 세션 — 사용자 결정 2026-10-27).
+[`harness/모델-선택.md`](../../harness/모델-선택.md). 띄울지의 기본값은 `harness-review` 「서브에이전트 구성」(Opus 일 때만, 그것도 병렬·대규모일 때만 사슬 — 사용자 결정 2026-10-27).

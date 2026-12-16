@@ -1,0 +1,10 @@
+--- a/src/query/query_executor.c
++++ b/src/query/query_executor.c
+@@ -17876,7 +17876,6 @@ qexec_gby_index_clear (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
+     }
+   st->n_clears++;
+   st->epoch++;
+-  qexec_gby_index_uncharge_all (st);
+   for (i = 0; i <= st->mask; i++)
+     {
+       st->index[i].len = -1;

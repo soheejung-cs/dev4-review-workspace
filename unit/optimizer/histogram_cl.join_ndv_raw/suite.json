@@ -1,0 +1,16 @@
+{
+ "name": "CBRD-29028 histogram_cl.cpp -- histogram_get_join_selectivity divides the non-MCV part by HistogramReader::nonmcv_distinct_for_join () = min (raw sum @48, scaled bucket NDV sum); constant equality and column NDV keep the scaled sum; a 48 B header blob is refused",
+ "requires": ["histogram_get_join_selectivity"],
+ "file": "src/optimizer/histogram/histogram_cl.cpp",
+ "mode": "cs",
+ "seams": ["histogram_init_reader_from_lhs"],
+ "test": "test.cpp",
+ "watch": [
+  "src/optimizer/histogram/histogram_cl.hpp",
+  "src/optimizer/histogram/histogram_reader.hpp",
+  "src/optimizer/histogram/histogram_reader.cpp",
+  "src/optimizer/histogram/histogram_builder.cpp"
+ ],
+ "fakes": "이음매 하나: histogram_init_reader_from_lhs(histogram_cl.cpp TU static) -- 실제 본문에서 클래스 캐시 분기(bind_fp_active_statement != NULL 일 때만)를 뺐다. pt_get_end_path_node 는 parser_support.c 본문. 진짜: histogram_get_join_selectivity·histogram_get_equal_selectivity·histogram_get_column_ndv 와 TU 안 호출, HistogramReader(test.cpp 에 histogram_reader.cpp 를 #include, byte_order.c). blob 은 OR_* 작성기, 헤더 크기는 hist::HEADER_V2_SIZE(base 48, head 56 + @48 raw).",
+ "origin": {"jira": "CBRD-29028", "finding": "harness-implement S4 단위 계약", "date": "2026-12-16"}
+}

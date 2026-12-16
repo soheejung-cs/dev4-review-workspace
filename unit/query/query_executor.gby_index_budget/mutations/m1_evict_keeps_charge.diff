@@ -1,0 +1,10 @@
+--- a/src/query/query_executor.c
++++ b/src/query/query_executor.c
+@@ -6056,7 +6056,6 @@ qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * co
+ 	  context->hash_size -= qdata_get_agg_hkey_size (key);
+ 	  context->hash_size -= qdata_get_agg_hvalue_size (value, false);
+ 	}
+-      context->hash_size -= value->batch_bytes;
+       mht_rem (context->hash_table, key, qdata_free_agg_hentry, NULL);
+       context->evictions++;	/* the page batch's key index may hold this group (qexec_batch_gby_consume ()) */
+     }
