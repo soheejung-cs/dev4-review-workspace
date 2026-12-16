@@ -162,7 +162,7 @@ memctx_hook_pool_check (void)
 	    {
 	      BAD ("page map does not lead to the unit");
 	    }
-	  if (unit->row != ((seg->kind == MEMCTX_ROW) ? MEMCTX_PAGE_ROW : 0))
+	  if (unit->arena != ((seg->kind == MEMCTX_ARENA) ? MEMCTX_PAGE_ARENA : 0))
 	    {
 	      BAD ("unit kind bit");
 	    }
@@ -174,7 +174,7 @@ memctx_hook_pool_check (void)
 	      const int n = 1 << o;
 	      int j, kept = 0;
 
-	      if ((unit->page[i] & MEMCTX_PAGE_ROW) != unit->row)
+	      if ((unit->page[i] & MEMCTX_PAGE_ARENA) != unit->arena)
 		{
 		  BAD ("page kind bit");
 		}
@@ -290,7 +290,7 @@ memctx_hook_pool_check (void)
       for (seg = memctx_Pool.retired_first[k]; seg != NULL; prev = seg, seg = seg->next)
 	{
 	  const size_t nunits = (seg->npages + MEMCTX_UNIT_PAGES - 1) / MEMCTX_UNIT_PAGES;
-	  const int row = (k + 1 == MEMCTX_ROW) ? MEMCTX_PAGE_ROW : 0;
+	  const int row = (k + 1 == MEMCTX_ARENA) ? MEMCTX_PAGE_ARENA : 0;
 	  size_t u;
 
 	  if (seg->state != MEMCTX_SEGMENT_RETIRED || seg->kind != k + 1 || seg->prev != prev || seg->dedicated_free)

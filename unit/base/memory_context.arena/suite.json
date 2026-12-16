@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 재설계 2단계(PR#9229 리뷰: 범프 포인터가 범용 free 와 섞인다) — ROW 컨텍스트의 두 종류: 닫힌 아레나(memctx_arena_create, MEMCTX_FLAG_CLOSED·머리 기술자의 MEMCTX_HEAD_CLOSED)와 행 창. AR1 아레나는 범프·reset·delete, 보유 블록 머리마다 표시(루트 아레나의 첫 블록·키운 블록·값 전용 블록), 행 창 블록은 표시 없음 / AR2 아레나 포인터의 범용 free: 무동작·집계, debug 는 memctx_check_failed — 블록을 읽지 않고 표만으로 판정(mprotect PROT_NONE) / AR3 행 창 포인터의 늦은 free(reset 뒤 같은 주소가 다시 깎인 경우·delete 뒤): 무동작·집계 없음·검사 없음(debug 포함) / AR4 행 창을 GENERAL 로 못 바꾸는 이유: reset 뒤 다시 깎인 주소의 늦은 free 가 살아 있는 청크를 놓는다 / AR5 아레나 포인터의 realloc: debug 멈춤, release 는 ROW realloc 그대로 / AR6 판정하지 않는 것: 지워진 아레나의 포인터(캐시의 블록), 다른 스레드에서의 free · AR7 닫힌 아레나의 큰 청크(memctx_alloc_large — GENERAL 세그먼트 블록, 머리에 LARGE|CLOSED): db_private_free 경로의 free 는 거절·집계(debug 멈춤, 블록을 읽지 않음), realloc 은 debug 멈춤·release 는 블록을 놓지 않음, memctx_free_large 와 아레나의 끝만 놓는다",
+ "name": "CBRD-28848 닫힌 아레나(PR#9229 리뷰: 범프 포인터가 범용 free 와 섞인다 · 2026-12-16 행 창 제거 뒤) — 범프 종류는 닫힌 아레나 하나(MEMCTX_ARENA, memctx_arena_create). AR1 아레나는 범프·reset·delete, 내준 주소의 페이지가 ARENA(루트 아레나의 첫 블록·키운 블록·요청 전용 블록), memctx_ptr_context 는 아레나 주소에 컨텍스트를 주지 않음 / AR2 아레나 포인터의 범용 free: 무동작·집계, debug 는 memctx_check_failed — 블록을 읽지 않고 페이지 바이트만으로 판정(mprotect PROT_NONE), release 도 매번(지름길 없음) / AR3 블록이 어떻게 됐든 같은 거절: reset 뒤 다시 깎인 주소(새 바이트 불변)·delete 뒤(캐시의 블록)·다른 스레드·다른 아레나가 블록을 다시 쥔 뒤 / AR4 아레나 포인터의 realloc: release·debug 모두 거절·집계(NULL, 값·아레나 불변) / AR5 닫힌 아레나의 큰 청크(memctx_alloc_large — GENERAL 세그먼트 블록, 머리에 LARGE|ARENA): db_private_free 경로의 free·realloc 은 거절·집계(debug 멈춤, 블록을 읽지 않음), memctx_free_large 와 아레나의 끝만 놓는다 / AR6 ARENA 세그먼트의 주소는 종류가 바뀌지 않는다(블록이 풀로 간 뒤 GENERAL 컨텍스트가 그 주소를 받지 않음, 옛 포인터의 free 는 여전히 거절)",
  "file": "src/base/memory_context.c",
  "mode": "server",
  "seams": [
@@ -13,33 +13,32 @@
  "requires": [
   "memctx_arena_create",
   "memctx_free_routed_slow",
-  "memctx_large_alloc"
+  "memctx_large_alloc",
+  "MEMCTX_ARENA"
  ],
  "watch": [
   "src/base/memory_context.h",
   "src/base/memory_alloc.c",
   "src/base/memory_hash.c",
   "src/query/expr_batch.c",
-  "src/query/query_executor.c",
-  "src/query/scan_manager.c",
-  "src/query/query_evaluator.c",
-  "src/query/fetch.c"
+  "src/query/query_executor.c"
  ],
  "fakes": "memctx_get_thread_state(thread_local MEMCTX_THREAD), memctx_check_failed(assert 대신 횟수·마지막 사유), memctx_debug_log_bypass(무시). 그 밖은 실코드 memory_context.c — mmap/mprotect 도 실제로 부른다(스레드 캐시 256KiB, bypass 1MiB).",
- "note": "실행: python3 -m tools.harness.unitseam run --rev <rev> --file src/base/memory_context.c --mode server --test unit/base/memory_context.arena/test.cpp --seam memctx_get_thread_state,memctx_check_failed,memctx_debug_log_bypass. requires 의 memctx_arena_create 가 없는 리비전(aef53005c 이하)에는 적용되지 않는다. AR2 의 release 집계는 '표까지 온 free' 만이다 — 스레드의 마지막 ROW free 와 같은 1 MiB 면 release 는 지름길(row_base)에서 끝나 세지 않는다(케이스는 row_base 를 0 으로 두고 본다). debug 는 주소마다 표를 본다. memctx_thread_switch 의 닫힌 아레나 assert 는 seam 이 아니라 다루지 않는다. AR4 는 계약 주석(memory_context.h '행 창을 GENERAL 로 바꿀 수 없는 이유')을 고정하는 케이스다 — GENERAL 의 세대 검사를 바꾸면 여기서 드러난다. [2026-12-16] AR7 은 헤더 없는 큰 청크(엔진 f43bbdb56 이상)에만 적용 — requires 에 memctx_large_alloc.",
+ "note": "실행: python3 -m tools.harness.unitseam run --rev <rev> --file src/base/memory_context.c --mode server --test unit/base/memory_context.arena/test.cpp --seam memctx_get_thread_state,memctx_check_failed,memctx_debug_log_bypass. requires 의 MEMCTX_ARENA 가 없는 리비전(행 창이 있던 3f8136d25 이하)에는 적용되지 않는다 — 그 리비전의 계약(행 창 값의 늦은 free 는 무동작, 닫힌 아레나만 거절)은 dev4 545c36c 이전의 이 suite(AR1~AR7)가 본다. memctx_thread_switch 의 아레나 assert 는 seam 이 아니라 다루지 않는다. memctx_free_moved 는 호출자가 live 를 확인한 포인터만 받는다(아레나 포인터는 live 가 아니다) — 직접 부르지 않는다(debug assert).",
  "origin": {
   "jira": "CBRD-28848",
-  "finding": "PR#9229 리뷰(범프(ROW) 포인터가 범용 db_private_free 경로와 섞인다) — 재설계 2단계: 닫힌 아레나",
-  "design": "claude-workspace/projects/CBRD-28848/재설계안-20261215.md 3절(행 창을 일반 컨텍스트로 바꾸는 부분은 철회), 감사 ~/dev/scratch/r28848/k/arena_audit.md",
+  "finding": "PR#9229 리뷰(범프 포인터가 범용 db_private_free 경로와 섞인다) — 재설계 2단계: 닫힌 아레나 · 2026-12-16 행 창 제거(실측에서 이득 없음): 범프 포인터가 범용 free·realloc 에 닿으면 언제나 계약 위반",
+  "design": "claude-workspace/projects/CBRD-28848/재설계안-20261215.md 3절·5절, 측정 claude-workspace/projects/CBRD-28848/측정-20261216/README.md, 감사 리뷰대응-20261215/아레나-감사.md",
   "date": "2026-12-15",
   "verified": [
    "9cb6c000c release·debug 빌드 트리 플래그: AR1~AR6 6/6 PASS",
    "9cb6c000c + mut_no_closed_check.diff(free 의 닫힌 아레나 판정 끔): AR2 FAIL(release: 집계 0 대 1·2·3, debug: memctx_check_failed 0 대 1), 나머지 PASS",
-   "3f8136d25(통합 브랜치 e6fc24561(닫힌 아레나) 위로 rebase 한 CBRD-28848-pool: 02f05e8bd(은퇴 ← 2a26dfa52) · e54fc5e6e(반환 데몬 ← a51186ead) · f43bbdb56(큰 청크 ← 17916abad, 닫힌 아레나의 큰 청크에 MEMCTX_HEAD_CLOSED) · 5704aabf7(헤더 자리 주소 거절 ← c6d0c8e3a) · 3f8136d25(주석)): release 7/7 · debug 7/7 PASS; + mut_large_not_closed → AR7 FAIL(release rc=10, debug SIGSEGV — 닫힌 표시 없는 큰 청크가 PROT_NONE 인 채 놓여 poison 이 폴트), + mut_no_closed_check → AR2 FAIL(그대로 적용됨)"
+   "3f8136d25(통합 브랜치 e6fc24561(닫힌 아레나) 위로 rebase 한 CBRD-28848-pool: 02f05e8bd(은퇴 ← 2a26dfa52) · e54fc5e6e(반환 데몬 ← a51186ead) · f43bbdb56(큰 청크 ← 17916abad, 닫힌 아레나의 큰 청크에 MEMCTX_HEAD_CLOSED) · 5704aabf7(헤더 자리 주소 거절 ← c6d0c8e3a) · 3f8136d25(주석)): release 7/7 · debug 7/7 PASS; + mut_large_not_closed → AR7 FAIL(release rc=10, debug SIGSEGV — 닫힌 표시 없는 큰 청크가 PROT_NONE 인 채 놓여 poison 이 폴트), + mut_no_closed_check → AR2 FAIL(그대로 적용됨)",
+   "0d05b3f47(행 창 제거: 8b4677687 질의 쪽 + 0d05b3f47 할당기 쪽, MEMCTX_ROW → MEMCTX_ARENA) release·debug 빌드 트리 플래그: AR1~AR6 release 6/6 · debug 6/6 PASS; + mut_no_arena_check → AR2·AR3·AR6 FAIL(release·debug 모두), + mut_large_not_arena → AR5 FAIL(release rc=10 — 뒤따르는 AR6 도 FAIL, debug rc=-11 SIGSEGV)"
   ]
  },
  "mutations": {
-  "mut_no_closed_check.diff": "memctx_free_routed_slow 의 닫힌 아레나 판정을 끔 — AR2 FAIL 기대",
-  "mut_large_not_closed.diff": "[3f8136d25 기준] memctx_large_attach 가 MEMCTX_HEAD_CLOSED 를 붙이지 않음 — AR7 FAIL 기대"
+  "mut_no_arena_check.diff": "[0d05b3f47 기준] memctx_free_routed_slow 가 ARENA 페이지의 free 를 거절·집계하지 않고 지나침 — AR2·AR3·AR6 FAIL 기대",
+  "mut_large_not_arena.diff": "[0d05b3f47 기준] memctx_large_attach 가 MEMCTX_HEAD_ARENA 를 붙이지 않음 — AR5 FAIL 기대(release: 큰 청크가 놓임, debug: PROT_NONE 인 블록의 poison 이 폴트)"
  }
 }

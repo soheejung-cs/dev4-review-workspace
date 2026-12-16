@@ -169,10 +169,10 @@ struct ctx_alloc : alloc_if
   MEMCTX *ctx;
   bool row;
   UINTPTR heap;
-  explicit ctx_alloc (MEMCTX_KIND kind) : ctx (nullptr), row (kind == MEMCTX_ROW), heap (hl_register_lea_heap ())
+  explicit ctx_alloc (MEMCTX_KIND kind) : ctx (nullptr), row (kind == MEMCTX_ARENA), heap (hl_register_lea_heap ())
   {
     REQUIRE (memctx_init (&root, nullptr, "bench", MEMCTX_GENERAL, nullptr) == NO_ERROR);
-    ctx = row ? memctx_create (&root, "bench_row", MEMCTX_ROW, nullptr) : &root;
+    ctx = row ? memctx_create (&root, "bench_row", MEMCTX_ARENA, nullptr) : &root;
     REQUIRE (ctx != nullptr);
   }
   ~ctx_alloc ()
@@ -612,7 +612,7 @@ TEST_CASE ("B3 mixed and rows", "[bench]")
 {
   backend ();
   report ("mixed", p_mixed);
-  report ("row_reset", rows, MEMCTX_ROW);
+  report ("row_reset", rows, MEMCTX_ARENA);
   report ("row_free_each", rows, MEMCTX_GENERAL);
   CHECK (tl_state.live_contexts == 0);
 }
@@ -679,7 +679,7 @@ TEST_CASE ("B4 the frees as db_private_free routes them", "[bench]")
   report_routed ("rt_small_batch", p_small_batch);
   report_routed ("rt_medium_pair", p_medium_pair);
   report_routed ("rt_mixed", p_mixed);
-  report_routed ("rt_row_reset", rows, MEMCTX_ROW);
+  report_routed ("rt_row_reset", rows, MEMCTX_ARENA);
   report_routed ("rt_row_free_each", rows, MEMCTX_GENERAL);
   CHECK (tl_state.live_contexts == 0);
 }

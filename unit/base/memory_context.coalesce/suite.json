@@ -1,0 +1,43 @@
+{
+ "name": "CBRD-28848 PR#9229 재설계 — 블록이 병합돼도 늦은 free 는 무해: C1 ARENA 블록도 병합(버디)되고 옛 아레나 주소의 free 는 페이지 바이트만으로 거절·집계(debug 는 멈춤, 새 바이트 0x01 불변), C2 GENERAL 블록은 놓일 때 병합(32 KiB 64개 → 같은 차수의 빈 블록이 남지 않음, 128 KiB 청크가 옛 청크 자리 위에), C3 (리뷰 r4924474585) 병합된 블록 안쪽의 옛 주소에 대한 free·liveness·realloc 은 페이지 상태·머리 기술자로 거절+집계(블록 바이트를 헤더로 읽지 않음), C4 (G2-04) 시스템이 세그먼트를 주지 않을 때 거절·로그는 1,2,4,… 번째에만·다시 주면 곧바로 서비스",
+ "file": "src/base/memory_context.c",
+ "mode": "server",
+ "seams": [
+  "memctx_get_thread_state",
+  "memctx_check_failed",
+  "memctx_debug_log_bypass",
+  "memctx_log_refusal",
+  "memctx_os_map"
+ ],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [],
+ "requires": [
+  "memctx_pool_get",
+  "memctx_buddy_free",
+  "memctx_initialize_backend",
+  "memctx_thread_trim",
+  "memctx_log_refusal",
+  "MEMCTX_ARENA"
+ ],
+ "watch": [
+  "src/base/memory_context.h"
+ ],
+ "fakes": "memctx_get_thread_state(thread_local), memctx_check_failed(횟수·마지막 사유), memctx_debug_log_bypass(무시), memctx_log_refusal(인자를 기록), memctx_os_map(시스템 mmap 을 1 MiB 정렬로 — 케이스가 거절을 켜면 NULL). 그 밖은 실코드. 스레드 캐시 0(놓는 블록이 곧바로 풀로).",
+ "note": "2026-12-15 재설계(세그먼트·버디·블록 밖 메타데이터)에 맞춰 다시 썼다 — 옛 판(슬롯·범위 소진 때만 병합·ROW 런 병합 금지)의 C1~C4 는 a75094291 이하에만 적용된다(requires 의 memctx_pool_get 으로 그 리비전은 건너뜀). 케이스는 순서에 의존한다(C2 가 C3 의 재료를 만든다, C4 는 거절 0건에서 시작). 2026-12-16 행 창 제거(CBRD-28848-rw): suite 이름을 memory_context.row_coalesce 에서 memory_context.coalesce 로 바꾸고 C1 을 새 계약(범프 포인터의 free 는 언제나 거절·집계)으로 고쳤다 — MEMCTX_ARENA 가 없는 리비전(3f8136d25 이하)에는 컴파일되지 않는다.",
+ "origin": {
+  "jira": "CBRD-28848",
+  "finding": "TLA+ 모델 D1 — ROW 런 병합이 '늦은 해제는 언제나 무동작' 계약을 깸",
+  "design": "dev4 tla/base/memctx/README.md (D1)",
+  "date": "2026-12-12",
+  "verified": [
+   "c6dd9eab9 release·debug 빌드 트리 플래그: C1·C2 2/2 PASS",
+   "3ca889a4b(수정 전) release·debug: C1 FAIL(옛 ROW 첫 슬롯이 새 ROW 런 안쪽, 헤더가 GENERAL 로 읽힘), C2 PASS",
+   "54cf293bd(CBRD-28848-fix, PR#9229 리뷰 대응 묶음 1) release·debug: C1~C3 3/3 PASS",
+   "09b45889b(수정 전)에는 C3 가 컴파일되지 않는다(memctx_ptr_slot 없음) — 수정 전 코드는 그 주소의 슬롯 시작을 블록 머리로 읽어 kind=1, owner=0x0101… 을 따라간다(정적 확인)",
+   "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release·debug: C1~C4 4/4 PASS",
+   "8933f977c(재설계 백엔드, 케이스 전면 교체): release 4/4 · debug 4/4 PASS",
+   "0d05b3f47(행 창 제거: 8b4677687 질의 쪽 + 0d05b3f47 할당기 쪽, MEMCTX_ROW → MEMCTX_ARENA) release·debug 빌드 트리 플래그: C1~C4 release 4/4 · debug 4/4 PASS"
+  ]
+ }
+}

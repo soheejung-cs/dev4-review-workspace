@@ -7,8 +7,8 @@
  *       context; outside a bracket the same call takes the private heap as before
  *   A2  [contract] (debug; r4924474637) the resource tracker stays balanced when a value moves out of its context past
  *       memctx_bypass_size: a db_private_*_external () value and a value of the request context are counted once
- *       throughout, a row window's value (never counted in its context) is counted at its move and uncounted by its
- *       free -- the request's leak check (pop_track ()) finds nothing.  Holds before the fix too: a debug build
+ *       throughout, a switched window's value (a cache's context: never counted there) is counted at its move and
+ *       uncounted by its free -- the request's leak check (pop_track ()) finds nothing.  Holds before the fix too: a debug build
  *       tracks every caller (the external functions pass rc_track true there), so the imbalance the review describes
  *       needs a caller that does not exist; the case keeps the balance from regressing
  *   A3  [contract] (debug; G1-03) a moved value that leaks is reported under its caller's file, not memory_alloc.c
@@ -195,19 +195,20 @@ TEST_CASE ("A2 the tracker stays balanced when a value moves out of its context"
   db_private_free (thrd, t);
   CHECK_FALSE (cubbase::restrack_pop_error ());
 
-  /* a row window's value: not counted in its context, counted at its move, uncounted by its free */
-  MEMCTX *row = memctx_create (nullptr, "row", MEMCTX_ROW, thrd);
-  REQUIRE (row != nullptr);
-  MEMCTX *saved = memctx_switch (thrd, row);
+  /* a switched window's value (a cache's context, which the tracker does not count): counted at its move, uncounted
+   * by its free */
+  MEMCTX *window = memctx_create (nullptr, "window", MEMCTX_GENERAL, thrd);
+  REQUIRE (window != nullptr);
+  MEMCTX *saved = memctx_switch (thrd, window);
   char *r = (char *) db_private_alloc (thrd, 1000);
   REQUIRE (r != nullptr);
-  REQUIRE (memctx_is_row_ptr (r));
+  REQUIRE (memctx_ptr_context (&thrd->memctx, r) == window);
   r = (char *) db_private_realloc (thrd, r, BYPASS + 4096);
   REQUIRE (r != nullptr);
   CHECK_FALSE (memctx_owns_ptr (r));
   (void) memctx_switch (thrd, saved);
   db_private_free (thrd, r);
-  memctx_delete (row);
+  memctx_delete (window);
   CHECK_FALSE (cubbase::restrack_pop_error ());
 
   /* the request's leak check */

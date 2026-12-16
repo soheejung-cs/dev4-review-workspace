@@ -1,11 +1,13 @@
+diff --git a/src/base/memory_context.c b/src/base/memory_context.c
+index 76a4d7e3d..4c5babaa2 100644
 --- a/src/base/memory_context.c
 +++ b/src/base/memory_context.c
-@@ -1502,7 +1502,7 @@
-   const int k = MEMCTX_GENERAL - 1;
-   MEMCTX_SEGMENT *seg;
+@@ -1504,7 +1504,7 @@ memctx_segment_over_cap (void)
  
--  if (memctx_Pool.retired_dedicated[k] <= MEMCTX_RETIRED_DEDICATED_MAX)
-+  if (true || memctx_Pool.retired_dedicated[k] <= MEMCTX_RETIRED_DEDICATED_MAX)
+   for (k = 0; k < MEMCTX_CACHE_KINDS; k++)
      {
-       return NULL;
-     }
+-      if (memctx_Pool.retired_dedicated[k] <= MEMCTX_RETIRED_DEDICATED_MAX)
++      if (true || memctx_Pool.retired_dedicated[k] <= MEMCTX_RETIRED_DEDICATED_MAX)
+ 	{
+ 	  continue;
+ 	}

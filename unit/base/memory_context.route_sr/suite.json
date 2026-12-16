@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 SERVER_MODE db_private_alloc/realloc/free 와 요청 컨텍스트 — 구간 안의 realloc(NULL) 은 요청 컨텍스트(SA 와 같은 배치, lea_dirty 안 섬), debug 자원 추적기는 컨텍스트 밖으로 이사한 값에서도 균형(추적하지 않는 호출은 이사 뒤에도 세지 않음, 행 창 값은 이사 때 한 번, 누수 보고 위치는 호출자)",
+ "name": "CBRD-28848 SERVER_MODE db_private_alloc/realloc/free 와 요청 컨텍스트 — 구간 안의 realloc(NULL) 은 요청 컨텍스트(SA 와 같은 배치, lea_dirty 안 섬), debug 자원 추적기는 컨텍스트 밖으로 이사한 값에서도 균형(추적하지 않는 호출은 이사 뒤에도 세지 않음, 전환된 창(캐시 컨텍스트) 값은 이사 때 한 번, 누수 보고 위치는 호출자)",
  "file": "src/base/memory_context.c",
  "mode": "server",
  "seams": [
@@ -19,7 +19,8 @@
  ],
  "requires": [
   "memctx_request_begin",
-  "memctx_ptr_slot"
+  "memctx_ptr_slot",
+  "MEMCTX_ARENA"
  ],
  "watch": [
   "src/base/memory_context.h",
@@ -29,7 +30,7 @@
   "src/base/resource_tracker.hpp"
  ],
  "fakes": "cubthread::get_entry(테스트의 엔트리 하나 — 실제 생성자로 만든다: private 힙·추적기), memctx_check_failed(횟수), memctx_debug_log_bypass(로그 없음), _er_log_debug(추적기의 누수 보고 글을 모음), prm_Def(use_system_malloc=no). 실코드: memory_context.c(대상 TU), memory_alloc.c(SERVER 의 db_private_*), lea_heap.c, thread_entry.cpp, resource_tracker.cpp. 범위 64MiB·캐시 256KiB·bypass 1MiB·요청 컨텍스트 켬.",
- "note": "A1 은 release·debug 모두, A2·A3 은 debug 빌드 트리 플래그에서만 컴파일된다(추적기는 SERVER debug 전용). A2 는 수정 전에도 PASS 다 — debug 빌드에서 db_private_*_external 이 rc_track=true 를 넘기므로(memory_alloc.c) 추적하지 않는 호출자가 없다. 균형이 깨지지 않는지 지키는 회귀 케이스로 둔다.",
+ "note": "A1 은 release·debug 모두, A2·A3 은 debug 빌드 트리 플래그에서만 컴파일된다(추적기는 SERVER debug 전용). A2 는 수정 전에도 PASS 다 — debug 빌드에서 db_private_*_external 이 rc_track=true 를 넘기므로(memory_alloc.c) 추적하지 않는 호출자가 없다. 균형이 깨지지 않는지 지키는 회귀 케이스로 둔다. [2026-12-16 행 창 제거, 엔진 CBRD-28848-rw 8b4677687·0d05b3f47] 범프 종류는 닫힌 아레나 하나(MEMCTX_ROW → MEMCTX_ARENA, MEMCTX_FLAG_CLOSED·row_base·last_alloc 삭제)다 — requires 에 MEMCTX_ARENA 를 넣어 그 이전 리비전에는 적용하지 않는다.",
  "origin": {
   "jira": "CBRD-28848",
   "pr": "9229",
@@ -40,7 +41,8 @@
    "09b45889b(수정 전) debug: A1 FAIL(realloc(NULL) 이 private 힙, test.cpp:128~130), A2 PASS(debug 빌드는 *_external 도 rc_track=true 라 리뷰가 말한 불균형은 재현되지 않는다), A3 FAIL(누수 보고 위치가 memory_alloc.c)",
    "09b45889b release: A1 FAIL",
    "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release·debug PASS (MEMCTX_CONFIG 에서 request_max_chunk 가 빠져 초기화식만 고침)",
-   "8933f977c(재설계 백엔드): release 1/1 · debug 3/3 PASS"
+   "8933f977c(재설계 백엔드): release 1/1 · debug 3/3 PASS",
+   "0d05b3f47(행 창 제거: 8b4677687 질의 쪽 + 0d05b3f47 할당기 쪽, MEMCTX_ROW → MEMCTX_ARENA) release·debug 빌드 트리 플래그: release 1/1 · debug 3/3 PASS(A2 의 셋째 값은 GENERAL 창의 값)"
   ]
  }
 }

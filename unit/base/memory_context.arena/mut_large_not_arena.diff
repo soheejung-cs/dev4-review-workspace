@@ -1,0 +1,14 @@
+diff --git a/src/base/memory_context.c b/src/base/memory_context.c
+index 76a4d7e3d..48bbc6f3e 100644
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -4041,7 +4041,8 @@ memctx_large_attach (MEMCTX * ctx, MEMCTX_HEAD * head, size_t bytes)
+   ctx->reset_slow = true;
+   /* a closed arena's large chunk says so here, as the pages of the arena's own blocks do: it is the arena's memory,
+    * and no free or realloc may meet it though it lies in a GENERAL segment */
+-  head->ctx = (MEMCTX *) ((uintptr_t) ctx | MEMCTX_HEAD_LARGE | ((ctx->kind == MEMCTX_ARENA) ? MEMCTX_HEAD_ARENA : 0));
++  /* mutation: a closed arena's large chunk does not say whose it is */
++  head->ctx = (MEMCTX *) ((uintptr_t) ctx | MEMCTX_HEAD_LARGE);
+   /* the thread last: a free that finds its own thread in the head goes on to the context */
+   MEMCTX_ATOMIC_STORE (&head->owner, ctx->ts);
+ }

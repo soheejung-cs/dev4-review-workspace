@@ -17,7 +17,8 @@
   "memctx_budget_begin",
   "memctx_grant_in_context",
   "memctx_grant_charge",
-  "memctx_large_alloc"
+  "memctx_large_alloc",
+  "MEMCTX_ARENA"
  ],
  "watch": [
   "src/base/memory_context.h",
@@ -29,7 +30,7 @@
   "src/query/subquery_cache.c"
  ],
  "fakes": "memctx_get_thread_state(thread_local MEMCTX_THREAD), memctx_check_failed(횟수·마지막 사유), memctx_debug_log_bypass(로그 없음), memctx_server_work_mem_limit(케이스가 정한 L — 실코드는 파라미터나 기계에서 계산). 그 밖은 실코드: memory_context.c(대상 TU). 범위 256MiB·스레드 캐시 256KiB·bypass 1MiB(memory_context.api 와 같음). prm_get_*·db_Io_page_size 는 seam 한 함수 안에서만 쓰여 자동 stub.",
- "note": "L4 는 NDEBUG 가 없을 때만(debug 빌드 트리 플래그) 등록된다. B2 의 끝(살아 있는 그랜트 보고)도 debug 만. B7 은 다른 스레드에서의 해제가 서버 합(I1)은 지키지만 그랜트를 받은 스레드의 예산·정확한 합은 못 고친다는 것을 보인다 — 그래서 xasl_merge_stats 가 리더 저장소를 워커에서 지우지 않게 바꿨다(2be5fa08f). 변이(release 플래그, 2be5fa08f): mut_reset_keeps_large(reset 이 큰 청크를 안 놓음) → L3 FAIL, mut_flush_keeps_reserved(flush 가 예약 델타를 안 비움) → B3·B7 FAIL, mut_grant_over_ceiling(하한·상한 자르기 삭제) → G1·G4·G6 FAIL, mut_release_not_once(release 가 그랜트를 비우지 않음) → B1·B3·B4 FAIL. B8(debug, bb0cd0369~): 그랜트를 받은 스레드가 아닌 곳의 reserve·release 와 예약보다 많은 해제를 그 자리에서 보고(memctx_check_failed 3건). (12-15) mut_reset_keeps_large 는 54cf293bd 에서 이미 적용되지 않는다 — 다시 만들지 않았다. (12-15) B12 는 memctx_budget_join 이 있는 리비전(87208a933~)에서만 컴파일된다 — 그 전 리비전으로 돌리려면 B12 를 빼야 한다.",
+ "note": "L4 는 NDEBUG 가 없을 때만(debug 빌드 트리 플래그) 등록된다. B2 의 끝(살아 있는 그랜트 보고)도 debug 만. B7 은 다른 스레드에서의 해제가 서버 합(I1)은 지키지만 그랜트를 받은 스레드의 예산·정확한 합은 못 고친다는 것을 보인다 — 그래서 xasl_merge_stats 가 리더 저장소를 워커에서 지우지 않게 바꿨다(2be5fa08f). 변이(release 플래그, 2be5fa08f): mut_reset_keeps_large(reset 이 큰 청크를 안 놓음) → L3 FAIL, mut_flush_keeps_reserved(flush 가 예약 델타를 안 비움) → B3·B7 FAIL, mut_grant_over_ceiling(하한·상한 자르기 삭제) → G1·G4·G6 FAIL, mut_release_not_once(release 가 그랜트를 비우지 않음) → B1·B3·B4 FAIL. B8(debug, bb0cd0369~): 그랜트를 받은 스레드가 아닌 곳의 reserve·release 와 예약보다 많은 해제를 그 자리에서 보고(memctx_check_failed 3건). (12-15) mut_reset_keeps_large 는 54cf293bd 에서 이미 적용되지 않는다 — 다시 만들지 않았다. (12-15) B12 는 memctx_budget_join 이 있는 리비전(87208a933~)에서만 컴파일된다 — 그 전 리비전으로 돌리려면 B12 를 빼야 한다. [2026-12-16 행 창 제거, 엔진 CBRD-28848-rw 8b4677687·0d05b3f47] 범프 종류는 닫힌 아레나 하나(MEMCTX_ROW → MEMCTX_ARENA, MEMCTX_FLAG_CLOSED·row_base·last_alloc 삭제)다 — requires 에 MEMCTX_ARENA 를 넣어 그 이전 리비전에는 적용하지 않는다.",
  "origin": {
   "jira": "CBRD-28848",
   "finding": "2단계 구현 단위 계약(plan ~/dev/utils/harness-out/impl/CBRD-28848-p2/plan.json)",
@@ -44,7 +45,8 @@
    "87208a933 release 20/20 · debug 22/22 PASS (B12 포함)",
    "변이 mut_budget_no_cas(예산 granted 를 CAS 없이 더함, release) 3회: B12 PASS — 읽기와 더하기 사이 창이 좁아 단위로는 못 잡는다. 그 성질은 TLA+ memctx_budget 의 Start 한 걸음(= CAS)과 QueryCapWithWorkers 가 본다",
    "c6d0c8e3a(CBRD-28848-pool: 은퇴 2a26dfa52 · 반환 데몬 a51186ead · 큰 청크 17916abad · 헤더 자리 주소 거절 c6d0c8e3a): release 20/20 · debug 22/22 PASS; + 변이(release) mut_calloc_always_clears → L2 FAIL(갓 온 페이지가 상주), mut_calloc_never_clears → L2 FAIL(쓰던 블록이 안 지워짐)",
-   "3f8136d25(통합 브랜치 e6fc24561 위로 rebase 한 CBRD-28848-pool): release 20/20 · debug 22/22 PASS; mut_calloc_always_clears·mut_calloc_never_clears → L2 FAIL"
+   "3f8136d25(통합 브랜치 e6fc24561 위로 rebase 한 CBRD-28848-pool): release 20/20 · debug 22/22 PASS; mut_calloc_always_clears·mut_calloc_never_clears → L2 FAIL",
+   "0d05b3f47(행 창 제거: 8b4677687 질의 쪽 + 0d05b3f47 할당기 쪽, MEMCTX_ROW → MEMCTX_ARENA) release·debug 빌드 트리 플래그: release 20/20 · debug 22/22 PASS"
   ]
  },
  "mutations": {

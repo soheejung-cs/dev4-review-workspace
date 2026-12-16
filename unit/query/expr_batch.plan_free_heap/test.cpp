@@ -374,7 +374,7 @@ TEST_CASE ("P4 a line the arena's context has no block for comes from the obstac
   CHECK (!from_obstack);
   CHECK (memctx_owns_ptr (line0));
 
-  use_up_segments (MEMCTX_ROW);
+  use_up_segments (MEMCTX_ARENA);
   /* lines until the arena's block is used up: the next one needs a block neither the pool nor the system has */
   void *line = nullptr;
   int n = 0;

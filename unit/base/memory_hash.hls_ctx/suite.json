@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 2단계 해시 리스트 스캔 표의 행 컨텍스트 — 실행 컨텍스트 밑 ROW 컨텍스트, 슬롯 배열은 0 으로 채운 큰 청크(범위 밖), 항목은 범위 안 포인터 올리기(16B 정렬), bypass 초과 항목은 큰 청크, put/get 체인, destroy 는 delete 한 번 / 실행이 끝난 뒤의 늦은 destroy 는 지워진 컨텍스트를 건드리지 않음(같은 자리 새 실행 컨텍스트 serial 비교)",
+ "name": "CBRD-28848 2단계 해시 리스트 스캔 표의 닫힌 아레나 — 실행 컨텍스트 밑 ARENA 컨텍스트, 슬롯 배열은 0 으로 채운 큰 청크(범위 밖), 항목은 범위 안 포인터 올리기(16B 정렬), bypass 초과 항목은 큰 청크, put/get 체인, destroy 는 delete 한 번 / 실행이 끝난 뒤의 늦은 destroy 는 지워진 컨텍스트를 건드리지 않음(같은 자리 새 실행 컨텍스트 serial 비교)",
  "file": "src/base/memory_context.c",
  "mode": "server",
  "seams": [
@@ -14,7 +14,8 @@
  ],
  "requires": [
   "memctx_alloc_large",
-  "memctx_large_alloc"
+  "memctx_large_alloc",
+  "MEMCTX_ARENA"
  ],
  "watch": [
   "src/base/memory_hash.c",
@@ -23,7 +24,7 @@
   "src/query/query_hash_scan.c"
  ],
  "fakes": "memctx_get_thread_state(thread_local), memctx_check_failed(횟수), memctx_debug_log_bypass(로그 없음). 실코드: memory_context.c(대상 TU), memory_hash.c(extra). ostk·er_set 등은 자동 stub(이 suite 에서는 닿지 않음 — parent NULL 의 ostk 경로는 develop 코드라 다루지 않는다). 범위 256MiB·캐시 256KiB·bypass 1MiB.",
- "note": "변이 mut_destroy_no_stale_check(mht_destroy_hls 가 실행 주소+serial 비교 없이 delete) → debug 에서 H2 FAIL(지워진 컨텍스트 사용 감지 1건). release 에서는 같은 변이가 해제된 MEMCTX 를 쓰므로 감지가 아니라 오염이다 — debug 로 돌린다.",
+ "note": "변이 mut_destroy_no_stale_check(mht_destroy_hls 가 실행 주소+serial 비교 없이 delete) → debug 에서 H2 FAIL(지워진 컨텍스트 사용 감지 1건). release 에서는 같은 변이가 해제된 MEMCTX 를 쓰므로 감지가 아니라 오염이다 — debug 로 돌린다. [2026-12-16 행 창 제거, 엔진 CBRD-28848-rw 8b4677687·0d05b3f47] 범프 종류는 닫힌 아레나 하나(MEMCTX_ROW → MEMCTX_ARENA, MEMCTX_FLAG_CLOSED·row_base·last_alloc 삭제)다 — requires 에 MEMCTX_ARENA 를 넣어 그 이전 리비전에는 적용하지 않는다.",
  "origin": {
   "jira": "CBRD-28848",
   "finding": "2단계 구현 단위 계약(4fbea3bd3)",
@@ -33,7 +34,8 @@
    "2be5fa08f release·debug H1·H2 2/2 PASS",
    "mut_destroy_no_stale_check(debug): H2 FAIL",
    "c6d0c8e3a(CBRD-28848-pool, 큰 청크를 malloc 대신 세그먼트 블록으로): release PASS — H1 의 슬롯 배열·임계 초과 엔트리는 이제 백엔드 주소(memctx_owns_ptr, GENERAL 세그먼트)다. aef53005c 이하에는 적용되지 않는다(requires memctx_large_alloc)",
-   "3f8136d25(통합 브랜치 e6fc24561 위로 rebase 한 CBRD-28848-pool): release 2/2 · debug 2/2 PASS — 슬롯 배열은 닫힌 아레나의 큰 청크(GENERAL 세그먼트 블록, LARGE|CLOSED)"
+   "3f8136d25(통합 브랜치 e6fc24561 위로 rebase 한 CBRD-28848-pool): release 2/2 · debug 2/2 PASS — 슬롯 배열은 닫힌 아레나의 큰 청크(GENERAL 세그먼트 블록, LARGE|CLOSED)",
+   "0d05b3f47(행 창 제거: 8b4677687 질의 쪽 + 0d05b3f47 할당기 쪽, MEMCTX_ROW → MEMCTX_ARENA) release·debug 빌드 트리 플래그: release 2/2 · debug 2/2 PASS"
   ]
  }
 }
