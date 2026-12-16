@@ -195,4 +195,4 @@ python3 -m tools.harness.implement_gate --plan <out>/plan.json [--base HEAD|upst
 
 ## 여러 에이전트로 쪼갤 때
 **수집(팩 만들기·심볼 조회·로그 읽기)은 낮추고, plan 판정·자기 리뷰·게이트 해석은 유지**한다 —
-[`harness/모델-선택.md`](../../harness/모델-선택.md). 띄울지의 기본값은 `harness-review` 「서브에이전트 구성」(메인 세션이 Opus 면 사슬, 그 밖은 단일 세션 — 사용자 결정 2026-10-27).
+[`harness/모델-선택.md`](../../harness/모델-선택.md). 띄울지의 기본값은 `harness-review` 「서브에이전트 구성」(Opus 일 때만, 그것도 병렬·대규모일 때만 사슬 — 사용자 결정 2026-10-27).
