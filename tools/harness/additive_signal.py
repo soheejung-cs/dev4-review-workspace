@@ -88,11 +88,12 @@ def flagged(rows: Iterable[Dict], cause_fns: Iterable[str] = ()) -> List[Dict]:
     return out
 
 
-def note(r: Dict) -> str:
-    return ('%s %s: 분기 +%d/-%d, 조건 항 +%d/-%d — 원인 함수가 아닌데 조건이 늘었다. 고치는 자리가 원인 자리인가'
+def note(r: Dict, has_cause: bool = True) -> str:
+    """표시 줄. has_cause=False 면 plan 에 원인 자리(root_cause)가 없어 원인 함수인지 모른다는 말로."""
+    who = '원인 함수가 아닌데' if has_cause else '원인 자리(plan.root_cause)가 없는데'
+    return ('%s %s: 분기 +%d/-%d, 조건 항 +%d/-%d — %s 조건이 늘었다. 고치는 자리가 원인 자리인가, 갈래마다 같은 검사를 복사하지 않았나'
             '(harness/근본원인-우선.md 원칙 2·4)' % (r['file'], r['function'], r['branches_added'], r['branches_removed'],
-                                                  r['conds_added'], r['conds_removed']))
-
+                                                  r['conds_added'], r['conds_removed'], who))
 
 if __name__ == '__main__':
     d = open(sys.argv[1], encoding='utf-8', errors='replace').read() if len(sys.argv) > 1 else sys.stdin.read()

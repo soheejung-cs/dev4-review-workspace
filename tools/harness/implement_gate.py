@@ -351,11 +351,12 @@ def main():
     #       표시가 있으면 판정 줄에 ⁺ 를 붙여 승인 표에서 보이게 한다. 원인 함수(root_cause.cause.site·role=root-fix)는 표시하지 않는다.
     from . import additive_signal as AS, gcc_warn as GW
     rows = AS.count(diff_text, _fn_of)
-    flags = AS.flagged(rows, cause_functions(plan))
+    causes = cause_functions(plan)
+    flags = AS.flagged(rows, causes)
     if rows:
         res['additive_signal'] = rows
     for r in flags:
-        res['checks'].setdefault('additive-note', []).append(AS.note(r))
+        res['checks'].setdefault('additive-note', []).append(AS.note(r, bool(causes)))
     res['additive_flag'] = bool(flags)
     if g_after is not None and changed_files:
         ranges = {}
@@ -370,7 +371,7 @@ def main():
     json.dump(res, open(os.path.join(out, 'gate.json'), 'w'), ensure_ascii=False, indent=1)
     verdict = 'GATE FAIL' if not res['ok'] else ('GATE OK' if not res.get('skipped') else 'GATE OK* (건너뛴 검사 있음 — 컴파일을 확인한 것이 아니다)')
     if res.get('additive_flag'):
-        verdict = verdict.replace('GATE OK', 'GATE OK⁺', 1).replace('GATE FAIL', 'GATE FAIL⁺', 1) + ' ⁺ 원인 함수가 아닌 곳에 조건이 늘었다(additive-note) — 승인 표에 싣는다'
+        verdict = verdict.replace('GATE OK', 'GATE OK⁺', 1).replace('GATE FAIL', 'GATE FAIL⁺', 1) + ' ⁺ 원인 자리가 아닌(또는 모르는) 함수에 조건이 늘었다(additive-note) — 승인 표에 싣는다'
     print(verdict + f' — files {len(changed_files)}, functions {len(touched)}')
     for m in res.get('skipped', []): print(f'  skipped: {m}')
     for k, v in res['checks'].items():
