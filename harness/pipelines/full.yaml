@@ -17,6 +17,7 @@ stages:
     tc_pack:     { impl: tc_pack }                           # TC PR(tc/pr-<N>) 본문·diff·결정론 점검 → tc_pack.md — TC 도 함께 리뷰(사용자 지시 2026-11-20)
     or_buf:      { impl: or_buf }                           # OR_ALIGNED_BUF 크기 vs 패킹 체인 (결정론)
     static_lint: { impl: static_lint }                      # 실수 범위 바깥 꼴·상태 버림·에러 경로·정렬 할당·조인 형상 체크리스트 → findings.auto.json (결정론, H-15·H-33)
+    additive:    { impl: additive }                          # 덧붙이기 신호(분기·조건 항 증감) + GCC 경고 강화 head/base diff — 참고(2026-12-16)
     unit_regress: { impl: unit_regress }                    # unit/ 의 리뷰용 단위 suite 중 이 PR 이 건드린 파일 것을 head/base 에 (unit_regress.py)
   infer:
     arch:        { impl: arch }                              # 계층 유추·리스크·다이어그램 (설계 층 입력)

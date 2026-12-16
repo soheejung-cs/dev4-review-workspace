@@ -120,6 +120,38 @@ def n_pr_refs(c, a):
     c['pr_refs'] = r; c['log'](f"pr_refs: {len(r['prs'])} PR refs, {len(r['hashes'])} hashes, {len(r['jiras'])} JIRA, warnings {len(r['warnings'])}" + (' — ' + ' | '.join(r['warnings']) if r['warnings'] else '')); return r
 
 
+def n_additive(c, a):
+    """덧붙이기 신호(바뀐 함수의 분기·조건 항 증감)와 GCC 경고 강화 diff(head·base, 바뀐 함수의 새 경고) — 참고 출력(반성-및-제안 §4.2 우선 1,
+    사용자 승인 2026-12-16). 결과는 additive_signal.json·gcc_warn.json 과 c['additive_md'](review_request 의 참고 절). 리뷰를 막지 않는다."""
+    from . import additive_signal as AS, gcc_warn as GW
+    g = c.need('g')
+    def fn_of(f, line):
+        fs = g.functions_in(f, [line]); return fs[0].name if fs else None
+    rows = AS.count(c.get('diff', ''), fn_of)
+    flags = AS.flagged(rows)
+    ranges = {}
+    for fid in c.get('changed_fids') or []:
+        fn = g.function(fid)
+        if fn: ranges.setdefault(fn.file, []).append((fn.start_line, fn.end_line, fn.name))
+    base = c.get('local_base') or 'upstream/develop'
+    mb = sh('git', '-C', c['repo'], 'merge-base', c['sha'], base).stdout.strip() or base
+    try:
+        gw = GW.new_warnings(c.need('wt'), mb, sorted(c.need('changed')), ranges)
+    except Exception as e:                 # 경고 diff 는 참고다 — 실패해도 리뷰는 돈다
+        gw = {'ran': False, 'reason': f'예외 {e}', 'files': {}, 'new': []}
+    json.dump({'rows': rows, 'flagged': flags}, open(os.path.join(c['out'], 'additive_signal.json'), 'w'), ensure_ascii=False, indent=1)
+    json.dump(gw, open(os.path.join(c['out'], 'gcc_warn.json'), 'w'), ensure_ascii=False, indent=1)
+    md = []
+    if flags:
+        md += ['- ⁺ ' + AS.note(r) for r in flags]
+    if gw.get('new') or not gw.get('ran'):
+        md += ['- ' + n for n in GW.notes(gw)]
+    c['additive_md'] = ('## 덧붙이기 신호·새 경고 (참고 — 결정론, 판정 아님)\n'
+                        '원인 자리가 아닌 함수에 조건이 늘었으면, 이 PR 의 수정 자리가 원인 자리인지 본다 — 증상 자리 덧붙이기면 `[설계 판정]` 으로 낸다'
+                        '(finding 의 `additive_patch`, 정본 `harness/근본원인-우선.md`).\n' + '\n'.join(md) + '\n') if md else ''
+    c['log'](f"additive: 표시 {len(flags)}/{len(rows)} 함수 · gcc_warn {'새 경고 ' + str(len(gw.get('new', []))) if gw.get('ran') else '건너뜀(' + str(gw.get('reason')) + ')'}")
+    return rows
+
 def _mandatory(rules_dir):
     """두 규칙 문서의 '의무 항목' 절만 뽑는다 — LLM 이 매 리뷰에서 반드시 확인할 것.
     성능 §0(사용 규약: 측정 먼저·핫/콜드·우선순위·C 에 C++ 관용구 금지·ID 인용)·§2(체크리스트), 설계 §0·§1·§2.
@@ -246,6 +278,7 @@ def n_review_request(c, a):
 
 {_unit_md}
 {_cs_md}
+{c.get('additive_md', '')}
 {TP.summary_md(c)}
 ## 아키텍처 유추 (arch.json 요약)
 """ + (('- touched layers: ' + ', '.join(arch['architecture']['touched_layers']) + '\n- edges: ' + '; '.join(f"{e['source']}->{e['target']}({e['calls']})" for e in arch['architecture']['connections'][:30]) + '\n- risks: ' + ('\n  - '.join(f"[{r['severity']}] {r['kind']} {r['component']}: {r['issue']}" for r in arch['risks']) or 'none')) if arch else '- (design infer 미실행)') + f"""
@@ -361,6 +394,7 @@ def n_report(c, a):
 REGISTRY = {'review_request': n_review_request, 'report': n_report, 'worktree': n_worktree, 'diff_map': n_diff_map, 'codegraph': n_codegraph, 'pack': n_pack, 'arch': n_arch, 'perf_claims': n_perf_claims, 'or_buf': n_or_buf,
             'validate': n_validate, 'gate': n_gate, 'self_check': n_self_check, 'episodic': n_episodic, 'pr_refs': n_pr_refs, 'unit_regress': n_unit_regress}
 REGISTRY['tc_pack'] = TP.node     # tc/pr-<N> 두 TC 리포의 본문·diff·결정론 점검 → tc_pack.md
+REGISTRY['additive'] = n_additive  # 덧붙이기 신호 + GCC 경고 강화 diff(참고) — additive_signal.json·gcc_warn.json
 REGISTRY['static_lint'] = SL.node   # findings.auto.json 에 append(or_buf 뒤) — 실수 범위 바깥 꼴·상태 버림·에러 경로·정렬 할당·조인 형상
 
 def load(path):

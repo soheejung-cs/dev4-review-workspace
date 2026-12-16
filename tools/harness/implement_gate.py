@@ -10,6 +10,7 @@
       (0-1) plan.develop_repro — 최신 develop 을 새로 빌드한 설치본에서의 재현(rev·BUILD_REV 대조, H-169)
       (2-2) 앞 상태를 er_errid () 로 재는 er_clear () 분기 — 참고(H-181)  (7) NUMERIC 경로 전환이면 performance 악영향 항목 필수(H-180)
       (5-1) 성능 변경(rule_ids)은 CBMC 동치 증명(variant.equiv) 또는 증명 대상이 아닌 이유(variant_exempt) — harness/동치검증-성능변형.md
+      (10-5) 참고: 덧붙이기 신호(additive_signal — 원인 함수가 아닌데 분기·조건 항이 늘면 ⁺) · GCC 경고 강화 head/base diff(gcc_warn)
 결과: <out>/gate.json + 표준출력 요약. 실패 = 코드를 고쳐 다시(재질의 1회 규칙은 스킬이 관리)."""
 import argparse, sys, json, os, subprocess, sys, tempfile, shutil
 import re as _re
@@ -88,6 +89,18 @@ def develop_repro_check(plan, repo):
                         % (inst, first[:60], rev)))
     else:
         out.append(('develop-repro-note', '설치본 %s 에 BUILD_REV 가 없다(지웠거나 경로가 틀림) — 빌드 rev 대조를 건너뜀' % (inst or '(빈 경로)')))
+    return out
+
+
+def cause_functions(plan):
+    """plan 이 원인 자리로 적은 함수 이름들 — root_cause.cause.site('file:function' 또는 'file:line' 이면 함수 없음)와 role=root-fix 인 changes."""
+    out = []
+    site = str(((plan.get('root_cause') or {}).get('cause') or {}).get('site', ''))
+    tail = site.rsplit(':', 1)[-1].strip() if ':' in site else site.strip()
+    if tail and not tail.isdigit():
+        out.append(tail.rstrip('()').strip())
+    out += [t for c in plan.get('changes', []) if c.get('role') == 'root-fix'
+            for t in _re.findall(r'[A-Za-z_][A-Za-z0-9_]*', c.get('function', '')) if len(t) > 2]
     return out
 
 
@@ -334,9 +347,30 @@ def main():
             fail(k, m)
         else:
             res['checks'].setdefault(k, []).append(m)
+    # (10-5) 참고: 덧붙이기 신호 + GCC 경고 강화 diff(반성-및-제안 §2.2 ⑩-5·§4.2 우선 1, 사용자 승인 2026-12-16). 실패로 쓰지 않는다 —
+    #       표시가 있으면 판정 줄에 ⁺ 를 붙여 승인 표에서 보이게 한다. 원인 함수(root_cause.cause.site·role=root-fix)는 표시하지 않는다.
+    from . import additive_signal as AS, gcc_warn as GW
+    rows = AS.count(diff_text, _fn_of)
+    flags = AS.flagged(rows, cause_functions(plan))
+    if rows:
+        res['additive_signal'] = rows
+    for r in flags:
+        res['checks'].setdefault('additive-note', []).append(AS.note(r))
+    res['additive_flag'] = bool(flags)
+    if g_after is not None and changed_files:
+        ranges = {}
+        for f, lns in changed_lines.items():
+            for fn in g_after.functions_in(f, lns):
+                ranges.setdefault(fn.file, []).append((fn.start_line, fn.end_line, fn.name))
+        gw = GW.new_warnings(repo, a.base, changed_files, ranges)
+        res['gcc_warn'] = gw
+        for m in GW.notes(gw):
+            res['checks'].setdefault('warn-note', []).append(m)
     res['changed_files'] = changed_files; res['touched_functions'] = touched
     json.dump(res, open(os.path.join(out, 'gate.json'), 'w'), ensure_ascii=False, indent=1)
     verdict = 'GATE FAIL' if not res['ok'] else ('GATE OK' if not res.get('skipped') else 'GATE OK* (건너뛴 검사 있음 — 컴파일을 확인한 것이 아니다)')
+    if res.get('additive_flag'):
+        verdict = verdict.replace('GATE OK', 'GATE OK⁺', 1).replace('GATE FAIL', 'GATE FAIL⁺', 1) + ' ⁺ 원인 함수가 아닌 곳에 조건이 늘었다(additive-note) — 승인 표에 싣는다'
     print(verdict + f' — files {len(changed_files)}, functions {len(touched)}')
     for m in res.get('skipped', []): print(f'  skipped: {m}')
     for k, v in res['checks'].items():
