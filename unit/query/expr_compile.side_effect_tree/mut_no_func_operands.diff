@@ -1,0 +1,12 @@
+--- a/src/query/expr_compile.c	2026-12-17 08:28:46.547197814 +0900
++++ b/src/query/expr_compile.c	2026-12-17 08:28:46.567197813 +0900
+@@ -4133,8 +4133,7 @@
+       }
+     case TYPE_FUNC:
+       return regu->value.funcp != NULL
+-	&& ((what->kind == EXPR_RUNS_QUERY && regu->value.funcp->ftype == F_CLASS_OF)
+-	    || expr_regu_list_runs (regu->value.funcp->operand, what));
++	&& (what->kind == EXPR_RUNS_QUERY && regu->value.funcp->ftype == F_CLASS_OF);
+     case TYPE_REGUVAL_LIST:
+       {
+ 	const REGU_VALUE_ITEM *item;

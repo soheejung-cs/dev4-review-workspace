@@ -1,0 +1,12 @@
+--- a/src/optimizer/histogram/histogram_cl.cpp	2026-12-17 08:26:40.111202254 +0900
++++ b/src/optimizer/histogram/histogram_cl.cpp	2026-12-17 08:26:40.131202253 +0900
+@@ -1537,7 +1537,8 @@
+ 	    {
+ 	      const T hi2 = r.bucket_hi<T> (1);
+ 	      const double q = frac (v, hi2, hi);
+-	      f = (q >= 0.5) ? 0.0 : clamp01 (1.0 - q / (1.0 - q));
++	      /* !(q < 0.5): a probe at -inf gives q = inf / inf = NaN -- infinitely far below, no mass */
++	      f = !(q < 0.5) ? 0.0 : clamp01 (1.0 - q / (1.0 - q));
+ 	    }
+ 	  else
+ 	    {

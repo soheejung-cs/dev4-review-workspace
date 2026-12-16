@@ -1,0 +1,26 @@
+{
+ "name": "PR#9294(CBRD-29079) expr_regu_has_side_effect 는 트리 전체를 본다 — expr_regu_runs (regu, {EXPR_RUNS_SIDE_EFFECT, NULL}): arith 좌·우·셋째, CASE/IF/DECODE 의 arith->pred 비교 피연산자, TYPE_FUNC 피연산자, TYPE_SP; 부작용 없는 트리 false, 스칼라 부질의는 내려가지 않음",
+ "file": "src/query/expr_compile.c",
+ "mode": "server",
+ "seams": [],
+ "test": "test.cpp",
+ "requires": [
+  "expr_regu_has_side_effect"
+ ],
+ "watch": [
+  "src/query/expr_compile.h",
+  "src/query/regu_var.hpp",
+  "src/xasl/xasl_predicate.hpp",
+  "src/query/fetch_arith_ops.c",
+  "src/query/query_aggregate.hpp"
+ ],
+ "fakes": "없음 — 트리는 메모리에 만들고 extern expr_regu_has_side_effect 만 부른다(실행 없음). s.next_value 는 pt_to_regu_variable 꼴(T_NEXT_VALUE, leftptr·rightptr 상수), TYPE_FUNC 는 funcp->operand REGU_VARIABLE_LIST(값 복사), TYPE_SP 는 type 만 읽혀 sp_ptr 은 0 버퍼, 스칼라 부질의는 TYPE_CONSTANT + 0 으로 채운 XASL. 외부 심볼은 전부 자동 stub(걷는 경로에서 안 불림).",
+ "note": "head 4007ffed7 10/10(server·cs 모두 — PR 이 walker 를 모든 모드로 옮긴 것 확인). base 71fa3bcf84 6/10: (b2) CASE 술어 비교 피연산자·그 경계(한 단계 아래·IF·DECODE)·(c) TYPE_FUNC 피연산자·그 경계(arith 아래 함수·TYPE_SP) 4건 FAIL = PR 의도 변화. (a)·(b1) 결과 갈래는 base 도 true(옛 walk 가 left/right/third 를 봤다). 변이: mut_no_pred.diff(arith->pred 미탐색) → (b2) 2건 FAIL, mut_no_func_operands.diff(TYPE_FUNC 피연산자 미탐색) → (c) 2건 FAIL, 나머지 PASS. 'current:' 1건은 양쪽 같은 현재 동작(부질의 안은 보지 않음) — 넓히는 변경이 오면 FAIL 로 보고된다.",
+ "origin": {
+  "pr": 9294,
+  "jira": "CBRD-29079",
+  "finding": "계약 suite(결함 없음) — 하네스 리뷰 3-1(c) 핵심 변경 함수 expr_regu_has_side_effect (bctx->side_effect 플래그 → 트리 질문)",
+  "comment": "https://github.com/CUBRID/cubrid/pull/9294",
+  "date": "2026-12-17"
+ }
+}

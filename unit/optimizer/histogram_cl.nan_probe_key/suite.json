@@ -1,0 +1,29 @@
+{
+ "name": "PR#9294(CBRD-29079) NaN 상수는 히스토그램 키가 없다 — histogram_extract_key 끝의 kind dbl·isnan 검사(FLOAT·MONETARY 갈래가 return true 대신 break), 추정기에서 x > NaN·x = NaN 추정 없음, 유한·±0·극값·±inf 는 키 유지 + O1 -inf 범위 프로브의 NaN 선택도(선재)",
+ "file": "src/optimizer/histogram/histogram_cl.cpp",
+ "mode": "cs",
+ "seams": [
+  "histogram_init_reader_from_lhs"
+ ],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "watch": [
+  "src/optimizer/histogram/histogram_cl.hpp",
+  "src/optimizer/histogram/histogram_reader.hpp",
+  "src/optimizer/histogram/histogram_reader.cpp",
+  "src/optimizer/query_planner.c"
+ ],
+ "fakes": "가짜는 이음매 하나 — histogram_init_reader_from_lhs(histogram_cl.null_probe 와 같은 것: PT_DOT_ 끝 이름의 info.name.histogram VARBIT 를 HistogramReader::reset 에 넘김, 클래스 캐시 분기 제외). 진짜: histogram_extract_key·histogram_get_comp_selectivity·histogram_get_equal_selectivity·comp_parts·HistogramReader(histogram_reader.cpp·byte_order.c 를 테스트에 포함). 상수 DB_VALUE 는 db_make_double/float/monetary 가 채우는 필드(data.d·data.f·data.money.amount)를 직접 — MONETARY 통화는 DB_CURRENCY_DOLLAR(DB_CURRENCY_DEFAULT 는 db_get_currency_default 를 불러 stub 에 걸림, 키는 통화를 읽지 않음). blob 은 빌더와 같은 OR_* 로 쓴 DOUBLE 열 1000행(MCV 5.0 0.5, 버킷 (..,10] 250·(10,20] 250, ndv 50씩).",
+ "note": "head 4007ffed7 9/9(계약 8 PASS, [defect] O1 PASS = 재현). base 71fa3bcf84 6/9 — NaN 키 2건·추정기 NaN 1건 FAIL(PR 의도 변화: base 는 true·key.dbl NaN, comp 는 success + NaN 선택도, eq 는 success), O1 두 건은 base 와 같음(선재). 변이 fix_o1_mirror_nan.diff(comp_parts 첫 버킷 거울의 `q >= 0.5` → `!(q < 0.5)`)에서 O1 defect FAIL, 나머지 계약 유지. O1: -inf 는 키를 얻고 comp_parts 첫 버킷 거울에서 q = (hi - v)/(hi2 - v) = inf/inf = NaN → f NaN → nonmcv_le_rows NaN → x > -inf·x <= -inf 가 success 와 NaN 선택도(x < -inf·x >= -inf 는 '<' 쪽이 NaN 을 버려 정상). 이 PR 이 qo_range_selectivity 의 isnan 가드(CBRD-28746, query_planner.c base:18931-18936)를 지웠으므로 범위 항(PT_BETWEEN_GT_INF 등)의 -inf 바인드는 base 에서 DEFAULT_RANGE_SELECTIVITY, head 에서 MAX(NaN, 0.0) = 0.0 이 될 수 있다 — 정적 판독, 이 suite 는 query_planner.c 를 돌리지 않는다. 리뷰 때 둔 'O1 contract'(-inf 에 >·>= = 1, <·<= = 1/1000 — head·base FAIL, 변이에서 PASS)는 unit_regress 가 매번 'suite 갱신 필요' 로 보고해 라이브러리에서 뺐다 — 결과는 harness-out/9294/4007ffed7/unit/histogram_cl.nan_probe_key/result.md.",
+ "origin": {
+  "pr": 9294,
+  "jira": "CBRD-29079",
+  "finding": "계약 suite — 하네스 리뷰 3-1(c) 핵심 변경 함수 histogram_extract_key; 관찰 O1(-inf 범위 프로브 NaN, 선재 + 가드 제거로 노출 가능)",
+  "comment": "https://github.com/CUBRID/cubrid/pull/9294",
+  "date": "2026-12-17"
+ },
+ "requires": [
+  "histogram_extract_key",
+  "histogram_get_comp_selectivity"
+ ]
+}
