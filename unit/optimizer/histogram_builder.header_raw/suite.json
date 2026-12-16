@@ -1,0 +1,11 @@
+{
+ "name": "CBRD-29028 histogram_builder.cpp / histogram_reader -- header nonmcv_ndv_raw (@48, 56 B header): builder writes the set value or the bucket NDV sum, reader's nonmcv_distinct_for_join () = min (raw, bucket sum) for raw >= 1, a 48 B header blob is refused",
+ "requires": ["HistogramBuilder"],
+ "file": "src/optimizer/histogram/histogram_builder.cpp",
+ "mode": "server",
+ "seams": [],
+ "test": "test.cpp",
+ "watch": ["src/optimizer/histogram/histogram_builder.hpp", "src/optimizer/histogram/histogram_reader.hpp", "src/optimizer/histogram/histogram_reader.cpp"],
+ "fakes": "db_private_alloc/free/realloc(debug·release 이름) -> malloc/free/realloc. 나머지 진짜.",
+ "origin": {"jira": "CBRD-29028", "finding": "harness-implement S4 단위 계약", "date": "2026-12-16"}
+}

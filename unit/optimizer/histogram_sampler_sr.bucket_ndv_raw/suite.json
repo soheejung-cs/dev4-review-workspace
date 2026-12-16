@@ -1,0 +1,20 @@
+{
+ "name": "CBRD-29028 histogram_sampler_sr.cpp -- build_blob () writes the bucket NDV sum before the #9101 scaling to the header (@48); bucket records keep the scaled NDVs; reader's nonmcv_distinct_for_join () = min (raw, scaled)",
+ "requires": ["build_blob"],
+ "file": "src/optimizer/histogram/histogram_sampler_sr.cpp",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "extra": ["src/storage/statistics_ndv.c", "src/optimizer/histogram/histogram_builder.cpp"],
+ "test": "test.cpp",
+ "watch": [
+  "src/optimizer/histogram/histogram_builder.hpp",
+  "src/optimizer/histogram/histogram_builder.cpp",
+  "src/optimizer/histogram/histogram_reader.hpp",
+  "src/optimizer/histogram/histogram_reader.cpp",
+  "src/optimizer/histogram/histogram_bucketizer.hpp",
+  "src/storage/statistics_ndv.c"
+ ],
+ "fakes": "db_private_alloc/free/realloc(debug·release 이름 둘 다) -> malloc/free/realloc. 나머지는 진짜: build_blob<int64>(hooks.cpp 래퍼), stats_estimate_ndv_from_sample·stats_analyze_mcv_list(statistics_ndv.c --extra), HistogramBuilder(histogram_builder.cpp --extra), HistogramReader(test.cpp #include). 표본은 추정기 답이 닫힌 꼴(모두 1번 -> 버킷 행 수, 모두 10번 -> 표본 distinct)만 쓴다.",
+ "origin": {"jira": "CBRD-29028", "finding": "harness-implement S4 단위 계약", "date": "2026-12-16"}
+}

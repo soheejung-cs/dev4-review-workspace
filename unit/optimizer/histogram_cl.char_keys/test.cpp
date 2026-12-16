@@ -181,7 +181,7 @@ static const std::string E_NA = "\xB3\xAA";
 namespace blob
 {
   const int MAGIC = 0, VERSION = 4, NMCV = 8, NBUCKETS = 12, STR_SIZE = 16, TYPE = 20, TOTAL_SIZE = 24,
-	    PRECISION = 28, TOTAL_ROWS = 32, NULL_FREQ = 40, HEADER = 48;
+	    PRECISION = 28, TOTAL_ROWS = 32, NULL_FREQ = 40, HEADER = (int) hist::HEADER_V2_SIZE;	/* 48 B, 56 B from CBRD-29028 */
   const int MCV_REC = 16, BUCKET_REC = 24;
 
   struct spec
