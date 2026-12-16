@@ -17,6 +17,7 @@ effort: high
 - `skills/sql-difftest/SKILL.md` — 「목표」(develop 선재는 한 줄), 리터럴 대조 오라클, raw diff 줄수, 재컴파일 경로. `agents/harness-repro.md` 절차 1 — EXECUTE 한 줄 하나. 자가진화 규칙 #151 — 바인드 ≤200·중첩 ≤100·VALUES ≤100행.
 - `~/.claude/CLAUDE.md`·메모리: 한국어 응답, 밖으로 나가는 글(코멘트·답글·PR 본문·JIRA·덱)에 다른 DB 제품 언급 0 — 이름·심볼·"참조 DB 참고" 류 표기 모두(게시 명령은 guard 규칙 10 이 막지만 덱·아티팩트는 직접 본다), 스펙 변화 리마인드(승인 요청에 스펙 변화가 있으면 `스펙 변화 확인:` 블록으로 AS-IS → TO-BE 를 짚었나 — 리뷰 코멘트 게시 승인도 같다: 코멘트 자체는 동작을 바꾸지 않지만, 보고서 §0 의 '사용자가 보게 되는 변화'(스펙·오류 코드·매뉴얼)가 비어 있지 않으면 승인 요청에 그 블록이 있어야 한다 — `skills/code-review/SKILL.md` §5), 메일·메시지 발신 금지, 타인 PR 코드 수정 금지.
 - 하네스 스키마 `harness/schemas/finding.json` — findings 면 필수 필드.
+- `harness/근본원인-우선.md` 「리뷰에서」 — 코멘트 초안이 가드·검사를 더하라고 제안하는데 원인 자리 진술(`root_cause`, 또는 `fix_level=symptom` + `why_not_root`)이 없으면 보류. 덧붙이기 지적(`additive_patch`)은 첫 줄이 `[설계 판정]` 이고 "원인 자리 → 고친 자리" 가 있나.
 
 ## 출력 — `gate.<산출물>.md`
 ```

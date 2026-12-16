@@ -10,6 +10,7 @@
       (0-1) plan.develop_repro — 최신 develop 을 새로 빌드한 설치본에서의 재현(rev·BUILD_REV 대조, H-169)
       (2-2) 앞 상태를 er_errid () 로 재는 er_clear () 분기 — 참고(H-181)  (7) NUMERIC 경로 전환이면 performance 악영향 항목 필수(H-180)
       (5-1) 성능 변경(rule_ids)은 CBMC 동치 증명(variant.equiv) 또는 증명 대상이 아닌 이유(variant_exempt) — harness/동치검증-성능변형.md
+      (10) 근본 원인 우선(root_cause.plan_issues — 2027-01-16 까지 참고, 그 뒤 실패) — harness/근본원인-우선.md
       (10-5) 참고: 덧붙이기 신호(additive_signal — 원인 함수가 아닌데 분기·조건 항이 늘면 ⁺) · GCC 경고 강화 head/base diff(gcc_warn)
 결과: <out>/gate.json + 표준출력 요약. 실패 = 코드를 고쳐 다시(재질의 1회 규칙은 스킬이 관리)."""
 import argparse, sys, json, os, subprocess, sys, tempfile, shutil
@@ -347,6 +348,17 @@ def main():
             fail(k, m)
         else:
             res['checks'].setdefault(k, []).append(m)
+    # (10) 근본 원인 우선 — harness/근본원인-우선.md, 검사 ⑩-1~4·6~8 은 root_cause.plan_issues. 사용자 결정 Q1(2026-12-16 "첫 달은 참고로 두자"):
+    #      GRACE_UNTIL(2027-01-16)까지는 root-cause-note(참고), 다음 날부터 실패.
+    from . import root_cause as RCM
+    rc_issues, rc_notes = RCM.plan_issues(plan, g_after, repo, lambda f, a_, b_: '\n'.join(_lines(repo, f)[a_ - 1:b_]))
+    for m in rc_issues:
+        if RCM.enforced():
+            fail('root-cause', m)
+        else:
+            res['checks'].setdefault('root-cause-note', []).append(RCM.grace_note() + ': ' + m)
+    for m in rc_notes:
+        res['checks'].setdefault('root-cause-note', []).append(m)
     # (10-5) 참고: 덧붙이기 신호 + GCC 경고 강화 diff(반성-및-제안 §2.2 ⑩-5·§4.2 우선 1, 사용자 승인 2026-12-16). 실패로 쓰지 않는다 —
     #       표시가 있으면 판정 줄에 ⁺ 를 붙여 승인 표에서 보이게 한다. 원인 함수(root_cause.cause.site·role=root-fix)는 표시하지 않는다.
     from . import additive_signal as AS, gcc_warn as GW

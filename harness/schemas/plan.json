@@ -127,6 +127,14 @@
      },
      "chosen": {
       "type": "boolean"
+     },
+     "kind": {
+      "enum": [
+       "local",
+       "structural",
+       "removal"
+      ],
+      "description": "local(그 자리 국소 수정) / structural(결함이 생기는 구조를 바꿈 — 갈래마다 복사한 검사를 한 관문으로, 계약을 타입으로 등) / removal(메커니즘을 없앰). 결함 수정이면 structural·removal 이 하나 이상(게이트 ⑩-8, 실험 #171) — 채택은 자유, 기각 이유는 필수"
      }
     }
    }
@@ -191,6 +199,17 @@
      "variant_exempt": {
       "type": "string",
       "description": "rule_ids 가 붙은 변경이 동치 증명 대상이 아닌 이유(새 알고리즘·자료구조·동작 변경 등) — 그 대신 무엇으로 정확성을 보나(미시 벤치 출력 대조·A/B·TC)"
+     },
+     "role": {
+      "enum": [
+       "root-fix",
+       "pattern-fix",
+       "defense",
+       "symptom-guard",
+       "cleanup",
+       "test-hook"
+      ],
+      "description": "이 변경이 원인에 대해 하는 일 — root-fix(원인 자리) / pattern-fix(같은 꼴의 다른 자리) / defense(원인을 고친 뒤 남기는 방어) / symptom-guard(증상 자리 막기) / cleanup / test-hook. 결함 수정이면 모두 symptom-guard·defense 일 수 없다(게이트 ⑩-4) — harness/근본원인-우선.md"
      }
     }
    }
@@ -221,8 +240,10 @@
        "shell",
        "medium",
        "concurrency",
-       "bench"
-      ]
+       "bench",
+       "root-only"
+      ],
+      "description": "root-only = 원인 자리만 고친 빌드로 재현이 사라지는지(원인 후보 확인, #183)"
      }
     }
    }
@@ -370,6 +391,143 @@
     "type": "string"
    },
    "description": "사용자 결정이 필요한 닫힌 질문"
+  },
+  "root_cause": {
+   "type": "object",
+   "description": "결함 수정의 증상 → 원인 사슬과 고치는 자리 — 정본 harness/근본원인-우선.md. develop_repro.result=reproduced 이면 게이트 ⑩ 이 본다(사용자 결정 2026-12-16 Q1: 2027-01-16 까지 참고, 그 뒤 실패)",
+   "properties": {
+    "symptom": {
+     "type": "object",
+     "properties": {
+      "site": {
+       "type": "string",
+       "description": "file:function 또는 file:line"
+      },
+      "observed": {
+       "type": "string",
+       "description": "무엇이 보이나(오류·크래시·오답)"
+      }
+     }
+    },
+    "cause": {
+     "type": "object",
+     "required": [
+      "site",
+      "statement"
+     ],
+     "properties": {
+      "site": {
+       "type": "string",
+       "description": "file:function 또는 file:line"
+      },
+      "statement": {
+       "type": "string",
+       "description": "어느 상태가 누구에 의해 언제 틀어지나"
+      },
+      "evidence": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "how_confirmed": {
+       "enum": [
+        "static",
+        "dynamic",
+        "gdb",
+        "instrumented",
+        "unit"
+       ]
+      }
+     }
+    },
+    "chain": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "증상 file:line → … → 원인 file:line"
+    },
+    "pattern": {
+     "type": "string",
+     "description": "결함 꼴 이름 — 같은 꼴을 찾을 수 있는 말"
+    },
+    "pattern_symbols": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "그 꼴을 만드는 함수·필드 이름(예: pt_converse_op) — 게이트가 그 호출자·사용자를 그래프에서 뽑아 pattern_sites 판정을 요구한다(⑩-6). 원인 함수의 호출자가 아니다"
+    },
+    "pattern_sites": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "required": [
+       "site",
+       "verdict"
+      ],
+      "properties": {
+       "site": {
+        "type": "string",
+        "description": "file:function 또는 file:line"
+       },
+       "verdict": {
+        "enum": [
+         "fixed-here",
+         "not-affected",
+         "separate"
+        ]
+       },
+       "why": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "fix_site": {
+     "enum": [
+      "cause",
+      "symptom",
+      "both"
+     ]
+    },
+    "fix_site_why": {
+     "type": "string",
+     "description": "fix_site 가 symptom·both 면 필수(40자 이상) — 원인 자리를 고치지 않는 이유(공용 API·다른 팀 모듈·출시 브랜치 호환 등). 원인은 별도 결함으로 남긴다"
+    },
+    "recurrence_guard": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "enum": [
+         "contract-suite",
+         "assert",
+         "static-check",
+         "type",
+         "tc"
+        ]
+       },
+       "where": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "history": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "선택: 같은 자리의 옛 수정 커밋과 그것이 증상 메우기였나(실험 #171 — 구조안의 가장 강한 근거였다)"
+    },
+    "not_applicable": {
+     "type": "string",
+     "description": "결함이 아닌 작업(기능·성능)일 때만 — 이유"
+    }
+   }
   }
  }
 }

@@ -23,5 +23,11 @@
     "merged_from": {"type": "array", "items": {"type": "string"}, "description": "종합 단계가 이 지적에 합친 원래 지적 id 들(findings.<g>.json). 합쳤으면 반드시 적는다 — merge_check 가 그 id 들의 refute 판단이 엇갈리면 needs_judgment 로 올린다(H-63 ③, #142)"},
     "needs_judgment": {"type": "boolean", "description": "사람(메인 루프)이 판정할 것 — 종합 단계·merge_check·adjudicate(결과 동일 미확인, #141)가 단다"},
     "judgment_basis": {"type": "array", "items": {"type": "string"}, "description": "needs_judgment 의 이유 — 엇갈린 판단을 나란히"},
+    "fix_level": {"enum": ["root", "symptom", "n/a"], "description": "proposal 이 고치는 층위 — category=버그 가능성·설계 판정이면 필수(harness/근본원인-우선.md). symptom 이면 why_not_root"},
+    "root_cause": {"type": "object", "properties": {"site": {"type": "string"}, "statement": {"type": "string"}, "evidence": {"type": "array", "items": {"type": "string"}}}, "description": "지적한 결함의 원인 자리(지적 자리와 다를 수 있다) — 버그 가능성 🔴🟡 이면 필수"},
+    "pattern_sites": {"anyOf": [{"type": "array", "items": {"type": "object", "properties": {"site": {"type": "string"}, "verdict": {"type": "string"}}}}, {"type": "string", "pattern": "^unchecked:"}], "description": "같은 꼴의 다른 자리 [{site, verdict}] 또는 \"unchecked: 이유\" — 버그 가능성 🔴🟡 이면 필수"},
+    "why_not_root": {"type": "string", "description": "fix_level=symptom 인 제안이 원인 자리를 고치지 않는 이유"},
+    "additive_patch": {"type": "object", "required": ["patched_site", "cause_site", "evidence"], "properties": {"patched_site": {"type": "string"}, "cause_site": {"type": "string"}, "evidence": {"type": "array", "items": {"type": "string"}}}, "description": "남의 PR 의 수정 자체가 증상 자리 덧붙이기다 — [설계 판정] 으로 게시하고 첫 줄에 '원인 자리 → 이 PR 이 고친 자리'(사용자 결정 2026-12-16 Q2)"},
+    "cert_risk": {"type": "object", "properties": {"severity": {"type": "integer", "minimum": 1, "maximum": 3}, "likelihood": {"type": "integer", "minimum": 1, "maximum": 3}, "detectable": {"type": "boolean"}, "repairable": {"type": "boolean"}, "priority": {"type": "integer"}, "level": {"enum": ["L1", "L2", "L3"]}}, "description": "선택: SEI CERT 위험 평가 — 판정기가 priority·level 을 계산한다. 중요도(🔴🟡🟢)를 대신하지 않는다(rules/보안코딩-CERT-규칙.md §0)"},
     "obligations": {"type": "object"}, "reasons": {"type": "array", "items": {"type": "string"}}
   } }

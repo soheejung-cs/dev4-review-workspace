@@ -8,6 +8,7 @@ import os, re, subprocess
 from typing import Dict, List, Tuple
 from .codegraph import CodeGraph
 from . import rule_ids as RI
+from . import root_cause as RCM   # 근본 원인 칸·덧붙이기 게시·CERT 등급(harness/근본원인-우선.md, 2026-12-16)
 
 
 def _ref_ok(e, check):
@@ -139,8 +140,13 @@ def adjudicate(repo: str, g: CodeGraph, changed: Dict[str, List[int]], findings:
                 if re.search(r'unfix|누락|leak|누수|짝', claim):
                     obligations['graph_supports'] = any(v > 0 for v in pair.values())
                     if obligations['graph_supports'] is False: reasons.append(f'그래프 상 관문 짝은 균형({pair}) — 주장과 모순(조건 분기 확인 필요)')
+        # 근본 원인 칸(harness/근본원인-우선.md) — fix_level·root_cause·pattern_sites·why_not_root, additive_patch 는 [설계 판정] 으로(Q2).
+        # 사용자 결정 Q1: 2027-01-16 까지는 참고 이유로만 남기고 status 를 바꾸지 않는다(root_cause.GRACE_UNTIL)
+        rc_block, rc_note = RCM.finding_check(f)
+        reasons += rc_block + rc_note
+        obligations['root_cause_ok'] = not rc_block
         # 결정론적 게이트
-        if obligations['why_present'] and obligations['proposal_present'] and obligations['anchor_exists'] and obligations['evidence_resolves'] and obligations['graph_supports'] is not False and obligations['baseline_ok'] and obligations['reach_ok'] and (f.get('layer') != '코드' or obligations['anchor_in_diff']):
+        if obligations['root_cause_ok'] and obligations['why_present'] and obligations['proposal_present'] and obligations['anchor_exists'] and obligations['evidence_resolves'] and obligations['graph_supports'] is not False and obligations['baseline_ok'] and obligations['reach_ok'] and (f.get('layer') != '코드' or obligations['anchor_in_diff']):
             status = 'valid'
         elif obligations['graph_supports'] is False or not obligations['anchor_exists']:
             status = 'invalid' if not obligations['anchor_exists'] else 'inconclusive'
@@ -176,7 +182,12 @@ def adjudicate(repo: str, g: CodeGraph, changed: Dict[str, List[int]], findings:
             if art and not os.path.exists(os.path.expanduser(str(art))): reasons.append(f'verification.artifact 경로가 없다: {art}')
             elif art: passed.append(f"verification [{v['method']}] + artifact 존재")
             else: passed.append(f"verification [{v['method']}] 있음" + (' (static 인데 file:line 인용 없음)' if v['method'] == 'static' and not re.search(r'\w+\.(c|cpp|h|hpp):\d+', v.get('result', '')) else ''))
+        if f.get('additive_patch'): passed.append('additive_patch — [설계 판정] 으로 게시(원인 자리 → 고친 자리, 사용자 결정 Q2)')
         r = fill_importance(dict(f, status=status, obligations=obligations, reasons=reasons, passed=passed))
+        _cm = RCM.cert_mismatch(r)
+        if _cm:
+            r['needs_judgment'] = True
+            r['judgment_basis'] = list(r.get('judgment_basis') or []) + [_cm]
         if r.get('result_same_unverified') and r.get('importance') != '높음':   # 중요도가 채워진 뒤에 본다
             r['needs_judgment'] = True
             r['judgment_basis'] = list(r.get('judgment_basis') or []) + ['중요도가 높음이 아닌데 그 근거가 정적 결과 동일 주장일 수 있다 — 재현 전에는 낮추지 않는다(H-116 ⑥)']
@@ -368,4 +379,4 @@ def comment_header(f: Dict) -> str:
     layer = '설계 리뷰' if f.get('layer') == '설계' else '코드 리뷰'
     head = f"[{layer}] [{f.get('category', '확인 질문')}] {IMPORTANCE_EMOJI.get(f.get('importance', '중간'), '🟡')}"
     # 선재 결함은 첫 줄에서 드러낸다 — 작성자가 "develop 도 같다" 로 답하고 끝나는 왕복을 줄인다 (2026-10-06)
-    return head + (' (develop 동일 — 별도 이슈 후보)' if f.get('preexisting') or (f.get('baseline') or {}).get('claim') == 'same' else '')
+    return head + (' (develop 동일 — 별도 이슈 후보)' if f.get('preexisting') or (f.get('baseline') or {}).get('claim') == 'same' else '') + RCM.additive_header(f)
