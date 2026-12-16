@@ -1,0 +1,28 @@
+{
+ "name": "xcache_check_recompilation_threshold — 재컴파일 임계(20% + 최소 50행·10페이지, 360초 관문)와 도달 시 처리(변형 있는 질의 전체 삭제 / 그 밖은 request-recompile 표시)",
+ "file": "src/query/xasl_cache.c",
+ "mode": "server",
+ "seams": [
+  "xcache_invalidate_entries",
+  "xcache_entry_set_request_recompile_flag"
+ ],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "watch": [
+  "src/query/xasl_cache.h",
+  "src/query/bind_variant.h",
+  "src/storage/system_catalog.h"
+ ],
+ "fakes": "catalog_get_class_info(다른 TU)는 케이스가 정한 현재 통계(heap 유무·ci_tot_pages·ci_tot_objects)를 related_objects 순서(oid.pageid = 번호)로 돌려준다 — 실제는 catalog dir S 잠금 아래 카탈로그 레코드 읽기. xcache_invalidate_entries 는 호출 수·검사 함수·인자(질의 sha1)만 기록(실제는 해시맵 전체를 돌며 mark_deleted). xcache_entry_set_request_recompile_flag 는 set 호출 수를 세고 케이스가 정한 값을 돌려준다. bind_dir 는 NULL 비교만 하므로 0x1 표식. xcache_get_class_size·xcache_is_size_changed·xcache_remove_query·xcache_entry_print_query_sha1 은 진짜.",
+ "origin": {
+  "pr": 9246,
+  "finding": "(지적 없음) 계약 suite — 절차 3-1(c)",
+  "comment": "",
+  "date": "2026-12-16"
+ },
+ "requires": [
+  "xcache_is_size_changed",
+  "xcache_remove_query"
+ ],
+ "note": "head dd9e5c815: [contract] 11/11 PASS. base(1ab8337aff·6c2db3e6a)는 xcache_is_size_changed·xcache_remove_query 가 없어 적용 안 됨(requires). 변이 1종: 비교를 >= 로 → T1 FAIL(경계 250 = 50+200 이 임계로 잡힘). SHA1Compute 는 FNV 가짜(같은 텍스트 = 같은 해시만 쓴다)."
+}
