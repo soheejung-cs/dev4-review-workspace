@@ -2,8 +2,8 @@
  * CBRD-28848 phase 1 -- memory contexts (src/base/memory_context.c, server).
  *
  * The API the executor relies on: a context tree whose reset deletes the children and calls the callbacks (latest
- * first) before releasing memory, two kinds (GENERAL size classes with an 8 byte header and a free list; ROW pointer
- * bump with no header), blocks of 8 KiB to 1 MiB taken from segments the backend maps as they are needed (the first
+ * first) before releasing memory, two kinds (GENERAL size classes with an 8 byte header and a free list; ARENA
+ * pointer bump with no header -- a closed arena, memory_context.arena), blocks of 8 KiB to 1 MiB taken from segments the backend maps as they are needed (the first
  * block of a context 8 KiB, each next one twice the last), a per-thread cache of released blocks capped by
  * memctx_thread_cache_size (the rest goes to the pool all threads share), and block granular accounting.  What a
  * block is and who holds it is written outside it and reached through the page map: the backend's own contract is
@@ -19,20 +19,20 @@
  *       old one is on the free lists as chunks of the largest classes that fit (all of it but less than 32 bytes) and
  *       a smaller request comes out of it; a reset drops the carved chunks; 16,393 bytes take a block of 32 KiB,
  *       64 KiB one of 128 KiB (its headers do not fit 64 KiB)
- *   T3c [contract] (self review G3-02) a ROW request takes its size rounded up to 16 bytes and no more (64 takes 64);
- *       a request of 0 bytes has an address of its own; the latest allocation grows in place by the same rounding
+ *   T3c [contract] (self review G3-02) an ARENA request takes its size rounded up to 16 bytes and no more (64 takes
+ *       64); a request of 0 bytes has an address of its own
  *   T4  [contract] a large chunk takes a block of its own and gives it back at its free (accounting drops at once)
- *   T5  [contract] owner lookup: the head of the block of any pointer names its context, its page its kind
+ *   T5  [contract] owner lookup: the head of the block of any pointer names its context, its page its kind; only a
+ *       GENERAL chunk has a context to be freed or resized in (memctx_ptr_context ())
  *   T6  [contract] block cache: a thread keeps released blocks up to the cap, the largest of the rest go to the pool
  *       (free there, their pages still the server's); the next context takes the kept blocks first
  *   T7  [contract] address test: context pointers in, malloc/stack/NULL out; a block is aligned to its size
  *   T8  [contract] accounting: context (recursive), thread and server totals follow every block
- *   T9  [contract] ROW late free: a free after the reset, after the delete (block cached) and after the block went
- *       back to the pool and its pages to the system does nothing; a block never changes kind (a released ROW block
- *       never serves a GENERAL context)
- *   T10 [contract] realloc: GENERAL in place within the class, copy beyond; ROW in place for the latest allocation,
- *       copy (bytes up to the bump pointer) otherwise
- *   T11 [contract] ROW reset rewinds the first block: the next row gets the same address
+ *   T9  [contract] a free of an arena's pointer: after the reset, after the delete (block cached) and after the block
+ *       went back to the pool and its pages to the system it is refused and counted, nothing read; a block never
+ *       changes kind (a released ARENA block never serves a GENERAL context, nor the other way)
+ *   T10 [contract] realloc: GENERAL in place within the class, copy beyond, into a large chunk
+ *   T11 [contract] an arena's reset rewinds the first block: the next round gets the same address
  *   T12 [contract] embedded (memctx_init) root and a child whose MEMCTX is a chunk of its parent
  *   T14 [contract] memctx_thread_final () gives every cached block to the pool
  *   T15 [contract] two threads with their own contexts and caches, the pool shared: no interference, totals back
@@ -41,20 +41,20 @@
  *       released block the thread keeps is the next request's of its order
  *   T17 [contract] a request above memctx_bypass_size is refused (NULL: the caller takes the existing heap), counted
  *       in a debug build; with the threshold raised, a dedicated block goes to the pool at its release
- *   T19 [contract] the threshold itself still fits a context; usable size of small, large and row values
- *   T20 [contract] (PR#9229 review, r4924474597) a ROW request within 16 bytes of SIZE_MAX, whose rounding wraps to
- *       0, is refused (NULL, the bump pointer and the latest allocation unchanged) -- on the release build's inline
- *       path as on the checked one
+ *   T19 [contract] the threshold itself still fits a context; usable size of small and large chunks
+ *   T20 [contract] (PR#9229 review, r4924474597) an ARENA request within 16 bytes of SIZE_MAX, whose rounding wraps
+ *       to 0, is refused (NULL, the bump pointer unchanged) -- on the release build's inline path as on the checked
+ *       one
  *   T21 [contract] (PR#9229 review, r4924474585) the page states tell what an address is without reading it: the
- *       first page of a GENERAL or ROW block a thread holds, an inner page, a page of a block that went back to the
- *       pool (its kind stays), an address outside every segment; a late free of a row value does nothing, a late
- *       free of a GENERAL address is refused and counted
+ *       first page of a GENERAL or ARENA block a thread holds, an inner page, a page of a block that went back to
+ *       the pool (its kind stays), an address outside every segment; a late free of an arena's pointer and of a
+ *       GENERAL address is refused and counted
  *   T23 [contract] (PR#9229 review, r4924474677) a spike's memory goes back to the system: after its contexts are
  *       gone and the thread retired, what the pool keeps mapped with its pages is its allowance at most, and a trim
  *       of everything leaves one segment mapped; a late free of an address up there is settled without a fault; the
  *       next spike gets memory again, zeroed; 4,000 random gives and takes with trims in between never fault
  *   D1  [contract] (debug build) double free, a free of a pointer that is no chunk, a context used by another thread,
- *       deleting the current context: each detected; freed GENERAL bytes and rewound ROW bytes are poisoned (0x7f)
+ *       deleting the current context: each detected; freed GENERAL bytes and rewound ARENA bytes are poisoned (0x7f)
  *
  * Gone with the first backend (64 KiB slots in one reserved range): T13 (free runs split and coalesce -- now
  * memory_context.buddy B1/B2), T18 and T22 (the pending lists: a thread keeps nothing past its cap now).
@@ -133,6 +133,14 @@ is_large (const void *p)
   return ((uintptr_t) memctx_unit_head (unit, p, page)->ctx & MEMCTX_HEAD_LARGE) != 0;
 }
 
+/* whether an address lies in an ARENA segment: its page says so, nothing of the address is read */
+static bool
+is_arena_ptr (const void *p)
+{
+  const int page = memctx_ptr_page (p);
+  return page != MEMCTX_PAGE_OUTSIDE && (page & MEMCTX_PAGE_ARENA) != 0;
+}
+
 /* the order of the block an address lies in */
 static int
 order_of (const void *p)
@@ -194,8 +202,8 @@ TEST_CASE ("T1 tree reset and delete, callback order", "[contract]")
   MEMCTX *root = memctx_create (nullptr, "root", MEMCTX_GENERAL, nullptr);
   REQUIRE (root != nullptr);
   MEMCTX *a = memctx_create (root, "a", MEMCTX_GENERAL, nullptr);
-  MEMCTX *b = memctx_create (root, "b", MEMCTX_ROW, nullptr);
-  MEMCTX *c = memctx_create (a, "c", MEMCTX_ROW, nullptr);
+  MEMCTX *b = memctx_create (root, "b", MEMCTX_ARENA, nullptr);
+  MEMCTX *c = memctx_create (a, "c", MEMCTX_ARENA, nullptr);
   REQUIRE ((a && b && c));
   REQUIRE (tl_state.live_contexts == 4);
 
@@ -219,7 +227,7 @@ TEST_CASE ("T1 tree reset and delete, callback order", "[contract]")
   memctx_reset (root);
   CHECK (g_order.empty ());
 
-  MEMCTX *d = memctx_create (root, "d", MEMCTX_ROW, nullptr);
+  MEMCTX *d = memctx_create (root, "d", MEMCTX_ARENA, nullptr);
   MEMCTX_CALLBACK cbd;
   memctx_register_reset_callback (d, &cbd, record, (void *) "D");
   g_order.clear ();
@@ -368,10 +376,10 @@ TEST_CASE ("T3b requests of 8 KiB and 16 KiB share blocks, and a block's rest is
   clean_thread ();
 }
 
-TEST_CASE ("T3c a ROW request takes its size rounded up to 16 bytes and no more", "[contract]")
+TEST_CASE ("T3c an ARENA request takes its size rounded up to 16 bytes and no more", "[contract]")
 {
   backend ();
-  MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ROW, nullptr);
+  MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ARENA, nullptr);
   REQUIRE (r != nullptr);
   /* self review G3-02: (size | 1) rounded up took 16 bytes more for every multiple of 16 (64 -> 80) */
   const size_t sizes[] = { 16, 32, 64, 1, 15, 17, 48, 4096 };
@@ -395,12 +403,6 @@ TEST_CASE ("T3c a ROW request takes its size rounded up to 16 bytes and no more"
   CHECK (z1 != z2);
   CHECK (z2 != after);
   CHECK (z1 != prev);
-  /* the latest allocation grows in place by the same rounding */
-  char *last = (char *) memctx_alloc (r, 64);
-  memset (last, 0x5a, 64);
-  CHECK (memctx_realloc (r, last, 128) == last);
-  char *follow = (char *) memctx_alloc (r, 16);
-  CHECK ((size_t) (follow - last) == 128);
   memctx_delete (r);
   clean_thread ();
 }
@@ -482,7 +484,7 @@ TEST_CASE ("T5 owner and kind from the block's head and page", "[contract]")
 {
   backend ();
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
-  MEMCTX *r = memctx_create (g, "r", MEMCTX_ROW, nullptr);
+  MEMCTX *r = memctx_create (g, "r", MEMCTX_ARENA, nullptr);
   REQUIRE ((g && r));
   for (int i = 0; i < 200; i++)
     {
@@ -491,13 +493,14 @@ TEST_CASE ("T5 owner and kind from the block's head and page", "[contract]")
       REQUIRE ((pg && pr));
       CHECK (owner_of (pg) == g);
       CHECK (block_of (pg)->kind == MEMCTX_GENERAL);
-      CHECK ((memctx_ptr_page (pg) & MEMCTX_PAGE_ROW) == 0);
-      CHECK (owner_of (pr) == r);
-      CHECK (block_of (pr)->kind == MEMCTX_ROW);
-      CHECK ((memctx_ptr_page (pr) & MEMCTX_PAGE_ROW) != 0);
+      CHECK ((memctx_ptr_page (pg) & MEMCTX_PAGE_ARENA) == 0);
+      CHECK (owner_of (pr) == nullptr);	/* an arena's memory is not freed or resized one by one */
+      CHECK (block_of (pr)->owner == r);
+      CHECK (block_of (pr)->kind == MEMCTX_ARENA);
+      CHECK ((memctx_ptr_page (pr) & MEMCTX_PAGE_ARENA) != 0);
       CHECK (block_of (pr)->head->owner == &tl_state);
-      CHECK (memctx_is_row_ptr (pr));
-      CHECK_FALSE (memctx_is_row_ptr (pg));
+      CHECK (is_arena_ptr (pr));
+      CHECK_FALSE (is_arena_ptr (pg));
     }
   memctx_delete (g);
   clean_thread ();
@@ -511,7 +514,7 @@ TEST_CASE ("T6 block cache cap, and the rest to the pool", "[contract]")
   memctx_thread_final (&tl_state);
   REQUIRE (tl_state.cached_bytes == 0);
 
-  MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ROW, nullptr);
+  MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ARENA, nullptr);
   REQUIRE (r != nullptr);
   std::vector<MEMCTX_BLOCK *> blocks;
   size_t total = 0;
@@ -560,9 +563,9 @@ TEST_CASE ("T6 block cache cap, and the rest to the pool", "[contract]")
   CHECK (went_back (blocks.back ()));
   CHECK (kept >= 1);
 
-  /* the next ROW context takes a kept block first: nothing leaves the pool */
+  /* the next ARENA context takes a kept block first: nothing leaves the pool */
   const size_t cached = tl_state.cached_bytes;
-  MEMCTX *r2 = memctx_create (nullptr, "r2", MEMCTX_ROW, nullptr);
+  MEMCTX *r2 = memctx_create (nullptr, "r2", MEMCTX_ARENA, nullptr);
   REQUIRE (r2 != nullptr);
   CHECK (tl_state.cached_bytes == cached - FIRST);
   CHECK (pool ().free_bytes == p1.free_bytes);
@@ -606,7 +609,7 @@ TEST_CASE ("T8 accounting", "[contract]")
   REQUIRE (memctx_init (&root, nullptr, "root", MEMCTX_GENERAL, nullptr) == NO_ERROR);
   CHECK (memctx_mem_allocated (&root, true) == 0);	/* no block until the first allocation */
   MEMCTX *g = memctx_create (&root, "g", MEMCTX_GENERAL, nullptr);
-  MEMCTX *r = memctx_create (g, "r", MEMCTX_ROW, nullptr);
+  MEMCTX *r = memctx_create (g, "r", MEMCTX_ARENA, nullptr);
   REQUIRE ((g && r));
   /* root holds g's MEMCTX, g holds r's: 8 KiB each */
   CHECK (memctx_mem_allocated (&root, false) == FIRST);
@@ -619,7 +622,7 @@ TEST_CASE ("T8 accounting", "[contract]")
       (void) memctx_alloc (r, 10000);	/* none fits the 2,704 bytes left: a second block, twice the first (64 KiB) */
     }
   CHECK (memctx_mem_allocated (r, false) == 32 * KIB + 64 * KIB);
-  (void) memctx_alloc (r, 60000);	/* above MEMCTX_ROW_MAX_BUMP, more than the block has left: a block of its own */
+  (void) memctx_alloc (r, 60000);	/* above MEMCTX_ARENA_MAX_BUMP, more than the block has left: a block of its own */
   (void) memctx_alloc (g, 20 * 1024);	/* a large chunk: a block of its own (32 KiB) */
   CHECK (memctx_mem_allocated (r, false) == 32 * KIB + 64 * KIB + 64 * KIB);
   CHECK (memctx_mem_allocated (g, false) == FIRST + 32 * KIB);
@@ -634,28 +637,31 @@ TEST_CASE ("T8 accounting", "[contract]")
   clean_thread ();
 }
 
-TEST_CASE ("T9 ROW late free does nothing, kinds stay apart", "[contract]")
+TEST_CASE ("T9 a free of an arena's pointer is refused whenever it comes, kinds stay apart", "[contract]")
 {
   backend ();
   memctx_thread_final (&tl_state);
   MEMCTX root;
   REQUIRE (memctx_init (&root, nullptr, "root", MEMCTX_GENERAL, nullptr) == NO_ERROR);
-  MEMCTX *r = memctx_create (&root, "r", MEMCTX_ROW, nullptr);
+  MEMCTX *r = memctx_create (&root, "r", MEMCTX_ARENA, nullptr);
   REQUIRE (r != nullptr);
   char *p = (char *) memctx_alloc (r, 40);
   REQUIRE (p != nullptr);
   MEMCTX_BLOCK *rblk = block_of (p);
   const uint64_t refused = memctx_foreign_free_count ();
+  const int checks = g_check_failed.load ();
   memctx_reset (r);
   char *bump = r->bump_ptr;
   memctx_free (p);		/* after the reset */
   CHECK (r->bump_ptr == bump);
-  memctx_delete (&root);	/* the ROW block goes to the cache */
-  CHECK (memctx_is_row_ptr (p));
+  CHECK (memctx_foreign_free_count () == refused + 1);
+  memctx_delete (&root);	/* the ARENA block goes to the cache */
+  CHECK (is_arena_ptr (p));
   CHECK (owner_of (p) == nullptr);
   memctx_free (p);		/* after the delete */
+  CHECK (memctx_foreign_free_count () == refused + 2);
 
-  /* a GENERAL context never takes the cached ROW block */
+  /* a GENERAL context never takes the cached ARENA block */
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
   REQUIRE (g != nullptr);
   void *q = memctx_alloc (g, 10);
@@ -663,29 +669,34 @@ TEST_CASE ("T9 ROW late free does nothing, kinds stay apart", "[contract]")
   CHECK (block_of (g) != rblk);
   MEMCTX_BLOCK *gblk = block_of (g);
   memctx_delete (g);		/* its GENERAL block goes to the cache */
-  CHECK_FALSE (memctx_is_row_ptr (gblk));
+  CHECK_FALSE (is_arena_ptr (gblk));
 
-  /* nor does a ROW context take a cached GENERAL block (a late free of a row value there would be taken for a
-   * chunk's) */
-  MEMCTX *r2 = memctx_create (nullptr, "r2", MEMCTX_ROW, nullptr);
+  /* nor does an ARENA context take a cached GENERAL block */
+  MEMCTX *r2 = memctx_create (nullptr, "r2", MEMCTX_ARENA, nullptr);
   REQUIRE (r2 != nullptr);
   CHECK (block_of (r2) != gblk);
-  CHECK (memctx_is_row_ptr (r2));
-  CHECK_FALSE (memctx_is_row_ptr (gblk));
+  CHECK (is_arena_ptr (r2));
+  CHECK_FALSE (is_arena_ptr (gblk));
   memctx_delete (r2);
 
-  /* after the block went back to the pool and its pages to the system: the free still does nothing */
+  /* after the block went back to the pool and its pages to the system: refused by its page still, nothing read */
   memctx_thread_final (&tl_state);
   (void) memctx_pool_trim (0);
   memctx_thread_trim_slow (&tl_state);
   CHECK (went_back (rblk));
-  CHECK (memctx_is_row_ptr (p));
+  CHECK (is_arena_ptr (p));
   memctx_free (p);
   CHECK_FALSE (memctx_free_checked (&tl_state, p));
-  CHECK (memctx_foreign_free_count () == refused);
-  /* a realloc of it is refused, though: there is no value to resize */
+  CHECK (memctx_foreign_free_count () == refused + 4);
+  /* and so is a realloc of it */
   void *reused = memctx_realloc_ptr (p, 10);
   CHECK (reused == nullptr);
+  CHECK (memctx_foreign_free_count () == refused + 5);
+#if !defined (NDEBUG)
+  CHECK (g_check_failed.load () == checks + 5);
+#else
+  CHECK (g_check_failed.load () == checks);
+#endif
   clean_thread ();
 }
 
@@ -693,8 +704,7 @@ TEST_CASE ("T10 realloc", "[contract]")
 {
   backend ();
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
-  MEMCTX *r = memctx_create (g, "r", MEMCTX_ROW, nullptr);
-  REQUIRE ((g && r));
+  REQUIRE (g != nullptr);
   char *a = (char *) memctx_alloc (g, 20);	/* class of 32: 24 bytes */
   memcpy (a, "0123456789abcdefghi", 20);
   CHECK (memctx_realloc (g, a, 24) == a);
@@ -707,26 +717,14 @@ TEST_CASE ("T10 realloc", "[contract]")
   REQUIRE (big != nullptr);
   CHECK (memcmp (big, "0123456789abcdefghi", 20) == 0);
   CHECK (is_large (big));
-
-  char *x = (char *) memctx_alloc (r, 16);
-  memcpy (x, "row-value-0123", 15);
-  char *x2 = (char *) memctx_realloc (r, x, 200);	/* the latest: grows in place */
-  CHECK (x2 == x);
-  char *y = (char *) memctx_alloc (r, 16);
-  memcpy (y, "second", 7);
-  char *x3 = (char *) memctx_realloc (r, x, 400);	/* not the latest: copied */
-  REQUIRE (x3 != nullptr);
-  CHECK (x3 != x);
-  CHECK (memcmp (x3, "row-value-0123", 15) == 0);
-  CHECK (memcmp (y, "second", 7) == 0);
   memctx_delete (g);
   clean_thread ();
 }
 
-TEST_CASE ("T11 ROW reset rewinds the first block", "[contract]")
+TEST_CASE ("T11 an arena's reset rewinds the first block", "[contract]")
 {
   backend ();
-  MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ROW, nullptr);
+  MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ARENA, nullptr);
   REQUIRE (r != nullptr);
   void *first = memctx_alloc (r, 33);
   for (int row = 0; row < 1000; row++)
@@ -746,7 +744,7 @@ TEST_CASE ("T12 embedded root, child header from its parent", "[contract]")
   backend ();
   MEMCTX root;
   REQUIRE (memctx_init (&root, nullptr, "root", MEMCTX_GENERAL, nullptr) == NO_ERROR);
-  MEMCTX *child = memctx_create (&root, "child", MEMCTX_ROW, nullptr);
+  MEMCTX *child = memctx_create (&root, "child", MEMCTX_ARENA, nullptr);
   REQUIRE (child != nullptr);
   CHECK (memctx_owns_ptr (child));
   CHECK (owner_of (child) == &root);
@@ -797,7 +795,7 @@ TEST_CASE ("T15 two threads, own contexts, shared pool", "[contract]")
 	bad++;
 	return;
       }
-    MEMCTX *r = memctx_create (&root, "r", MEMCTX_ROW, nullptr);
+    MEMCTX *r = memctx_create (&root, "r", MEMCTX_ARENA, nullptr);
     std::vector<void *> live;
     for (int i = 0; i < 20000 && r != nullptr; i++)
       {
@@ -807,7 +805,7 @@ TEST_CASE ("T15 two threads, own contexts, shared pool", "[contract]")
 	  }
 	char *v = (char *) memctx_alloc (r, 1 + (i * seed) % 20000);
 	void *c = memctx_alloc (&root, 1 + (i * 7 + seed) % 12000);
-	if (v == nullptr || c == nullptr || owner_of (v) != r || owner_of (c) != &root)
+	if (v == nullptr || c == nullptr || block_of (v)->owner != r || owner_of (c) != &root)
 	  {
 	    bad++;
 	    break;
@@ -840,9 +838,9 @@ TEST_CASE ("T16 blocks up to the threshold: the order that holds the request, ex
   backend ();
   memctx_thread_final (&tl_state);
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
-  MEMCTX *r = memctx_create (g, "r", MEMCTX_ROW, nullptr);
+  MEMCTX *r = memctx_create (g, "r", MEMCTX_ARENA, nullptr);
   REQUIRE ((g && r));
-  (void) memctx_alloc (r, 100);	/* r's first block: the keeper, so the large ROW request below takes its own */
+  (void) memctx_alloc (r, 100);	/* r's first block: the keeper, so the large ARENA request below takes its own */
   const size_t g0 = memctx_mem_allocated (g, false), r0 = memctx_mem_allocated (r, false);
   const size_t thread0 = tl_state.mem_allocated, server0 = memctx_server_mem_allocated ();
 
@@ -869,13 +867,13 @@ TEST_CASE ("T16 blocks up to the threshold: the order that holds the request, ex
   CHECK (order_of (a) == MEMCTX_ORDER_DEDICATED);
   CHECK (memctx_usable_size (a) == own);
   CHECK (memctx_mem_allocated (g, false) == g0 + 256 * KIB + own);
-  /* a ROW request of 1 MiB: 64 + 1 MiB, a segment of the ROW kind */
+  /* an ARENA request of 1 MiB: 64 + 1 MiB, a segment of the ARENA kind */
   void *ra = memctx_alloc (r, BYPASS);
   REQUIRE (ra != nullptr);
   CHECK (order_of (ra) == MEMCTX_ORDER_DEDICATED);
-  CHECK (block_of (ra)->kind == MEMCTX_ROW);
-  CHECK (memctx_is_row_ptr (ra));
-  CHECK (memctx_is_row_ptr ((char *) ra + BYPASS - 1));
+  CHECK (block_of (ra)->kind == MEMCTX_ARENA);
+  CHECK (is_arena_ptr (ra));
+  CHECK (is_arena_ptr ((char *) ra + BYPASS - 1));
   CHECK (block_of (ra) != block_of (a));
   CHECK (memctx_mem_allocated (r, false) == r0 + own);
   /* the thread and the server count the blocks' bytes, nothing more */
@@ -906,12 +904,12 @@ TEST_CASE ("T16 blocks up to the threshold: the order that holds the request, ex
   CHECK (tl_state.cached_bytes == cached0);
   memctx_free (m2);
   memctx_delete (g);
-  /* the end of the query: the dedicated segments are retired, the GENERAL one and the ROW one alike -- their memory
+  /* the end of the query: the dedicated segments are retired, the GENERAL one and the ARENA one alike -- their memory
    * goes back to the system, their addresses stay the backend's and of their kind */
   memctx_thread_trim (&tl_state);
   CHECK ((memctx_ptr_page (a) & MEMCTX_PAGE_STATE_MASK) == MEMCTX_PAGE_DEAD);
   CHECK ((memctx_ptr_page (ra) & MEMCTX_PAGE_STATE_MASK) == MEMCTX_PAGE_DEAD);
-  CHECK (memctx_is_row_ptr (ra));
+  CHECK (is_arena_ptr (ra));
   CHECK (memctx_server_mem_allocated () == server0 - thread0);	/* g and r held every block of the thread */
   clean_thread ();
 }
@@ -921,7 +919,7 @@ TEST_CASE ("T17 above the threshold: refused, counted; a dedicated block goes to
   backend ();
   CHECK (memctx_Bypass_size == BYPASS);
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
-  MEMCTX *r = memctx_create (g, "r", MEMCTX_ROW, nullptr);
+  MEMCTX *r = memctx_create (g, "r", MEMCTX_ARENA, nullptr);
   REQUIRE ((g && r));
   (void) memctx_alloc (r, 100);
   const size_t held = tl_state.mem_allocated;
@@ -976,8 +974,7 @@ TEST_CASE ("T19 the threshold fits a context, usable size", "[contract]")
 {
   backend ();
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
-  MEMCTX *r = memctx_create (g, "r", MEMCTX_ROW, nullptr);
-  REQUIRE ((g && r));
+  REQUIRE (g != nullptr);
   void *at = memctx_alloc (g, BYPASS);
   REQUIRE (at != nullptr);
   CHECK (order_of (at) == MEMCTX_MAX_ORDER);
@@ -988,23 +985,19 @@ TEST_CASE ("T19 the threshold fits a context, usable size", "[contract]")
   CHECK (memctx_usable_size (s) == 136);	/* the class that holds 128 bytes and 8 more */
   void *l = memctx_alloc (g, 20000);
   CHECK (memctx_usable_size (l) == 32 * KIB);
-  char *x = (char *) memctx_alloc (r, 40);
-  (void) memctx_alloc (r, 24);
-  CHECK (memctx_usable_size (x) == 48 + 32);	/* up to the bump pointer: its own 48 bytes and the next 32 */
   memctx_delete (g);
   memctx_thread_trim (&tl_state);
   clean_thread ();
 }
 
-TEST_CASE ("T20 a row request whose rounding wraps is refused", "[contract]")
+TEST_CASE ("T20 an arena request whose rounding wraps is refused", "[contract]")
 {
   backend ();
-  MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ROW, nullptr);
+  MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ARENA, nullptr);
   REQUIRE (r != nullptr);
   char *first = (char *) memctx_alloc (r, 16);
   REQUIRE (first != nullptr);
   char *const bump = r->bump_ptr;
-  char *const last = r->last_alloc;
   REQUIRE (bump < r->bump_end);
 
   /* SIZE_MAX - 15 .. SIZE_MAX: rounded up to 16 with one more byte, each wraps to 0 */
@@ -1013,7 +1006,6 @@ TEST_CASE ("T20 a row request whose rounding wraps is refused", "[contract]")
       INFO ("size SIZE_MAX - " << back - 1);
       CHECK (memctx_alloc (r, (size_t) 0 - back) == nullptr);
       CHECK (r->bump_ptr == bump);
-      CHECK (r->last_alloc == last);
     }
   /* the first size that does not wrap is refused for its size */
   CHECK (memctx_alloc (r, (size_t) 0 - 17) == nullptr);
@@ -1030,7 +1022,7 @@ TEST_CASE ("T21 the page states tell what an address is without reading it", "[c
   backend ();
   memctx_thread_final (&tl_state);
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
-  MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ROW, nullptr);
+  MEMCTX *r = memctx_create (nullptr, "r", MEMCTX_ARENA, nullptr);
   REQUIRE ((g && r));
   void *pg = memctx_alloc (g, 100);
   void *pr = memctx_alloc (r, 100);
@@ -1040,12 +1032,12 @@ TEST_CASE ("T21 the page states tell what an address is without reading it", "[c
   const int HEAD = MEMCTX_PAGE_HEAD, INNER = MEMCTX_PAGE_INNER, STATE = MEMCTX_PAGE_STATE_MASK;
 
   CHECK (memctx_ptr_page (pg) == (HEAD | 1));
-  CHECK (memctx_ptr_page (pr) == (MEMCTX_PAGE_ROW | HEAD | 1));
+  CHECK (memctx_ptr_page (pr) == (MEMCTX_PAGE_ARENA | HEAD | 1));
   CHECK (memctx_ptr_page (big) == (HEAD | 5));
   CHECK (memctx_ptr_page ((char *) big + 70000) == (INNER | 5));	/* inside the block */
   CHECK (memctx_ptr_page ((char *) gblk + 4096) == (INNER | 1));
-  CHECK (memctx_is_row_ptr (pr));
-  CHECK_FALSE (memctx_is_row_ptr (pg));
+  CHECK (is_arena_ptr (pr));
+  CHECK_FALSE (is_arena_ptr (pg));
   int local = 0;
   CHECK (memctx_ptr_page (&local) == MEMCTX_PAGE_OUTSIDE);
   CHECK (memctx_ptr_page (nullptr) == MEMCTX_PAGE_OUTSIDE);
@@ -1055,7 +1047,7 @@ TEST_CASE ("T21 the page states tell what an address is without reading it", "[c
   CHECK (gblk->head->ctx == g);
   CHECK (block_of (pr)->head->ctx == r);
   CHECK (memctx_ptr_is_live (&tl_state, pg));
-  CHECK (memctx_ptr_is_live (&tl_state, pr));
+  CHECK_FALSE (memctx_ptr_is_live (&tl_state, pr));	/* an arena's: never one to free or resize */
   /* an address inside the large chunk is not the chunk: not live, whatever its bytes are */
   memset (big, 0, 100000);
   CHECK_FALSE (memctx_ptr_is_live (&tl_state, (char *) big + 70000));
@@ -1072,7 +1064,7 @@ TEST_CASE ("T21 the page states tell what an address is without reading it", "[c
   memctx_delete (r);
   CHECK (MEMCTX_ATOMIC_LOAD (&gblk->head->owner) == nullptr);
   CHECK ((memctx_ptr_page (pg) & STATE) == HEAD);
-  CHECK ((memctx_ptr_page (pr) & MEMCTX_PAGE_ROW) != 0);
+  CHECK ((memctx_ptr_page (pr) & MEMCTX_PAGE_ARENA) != 0);
   CHECK_FALSE (memctx_ptr_is_live (&tl_state, pg));
   CHECK_FALSE (memctx_ptr_is_live (&tl_state, pr));
 
@@ -1082,28 +1074,28 @@ TEST_CASE ("T21 the page states tell what an address is without reading it", "[c
   CHECK (went_back (pr));
   CHECK (went_back (big));
   CHECK (went_back ((char *) big + 70000));
-  CHECK ((memctx_ptr_page (pg) & MEMCTX_PAGE_ROW) == 0);
-  CHECK (memctx_is_row_ptr (pr));
+  CHECK ((memctx_ptr_page (pg) & MEMCTX_PAGE_ARENA) == 0);
+  CHECK (is_arena_ptr (pr));
   CHECK_FALSE (memctx_ptr_is_live (&tl_state, pg));
   CHECK_FALSE (memctx_ptr_is_live (&tl_state, pr));
 
-  /* a late free of the row value does nothing; of the GENERAL addresses it is refused and counted */
+  /* a late free of the arena's pointer and of the GENERAL addresses is refused and counted */
   const uint64_t refused = memctx_foreign_free_count ();
   memctx_free (pr);
   CHECK_FALSE (memctx_free_checked (&tl_state, pr));
-  CHECK (memctx_foreign_free_count () == refused);
+  CHECK (memctx_foreign_free_count () == refused + 2);
   CHECK_FALSE (memctx_free_checked (&tl_state, pg));
   memctx_free (big);
-  CHECK (memctx_foreign_free_count () == refused + 2);
+  CHECK (memctx_foreign_free_count () == refused + 4);
 
   /* an address no segment holds: nothing there is the backend's, and nothing is read */
   char *never = (char *) ((uintptr_t) 0x7f0000000000ULL - 4096 + 128);
   if (memctx_ptr_page (never) == MEMCTX_PAGE_OUTSIDE)
     {
-      CHECK_FALSE (memctx_is_row_ptr (never));
+      CHECK_FALSE (is_arena_ptr (never));
       CHECK_FALSE (memctx_ptr_is_live (&tl_state, never));
       CHECK_FALSE (memctx_free_checked (&tl_state, never));
-      CHECK (memctx_foreign_free_count () == refused + 3);
+      CHECK (memctx_foreign_free_count () == refused + 5);
     }
   clean_thread ();
 }
@@ -1119,10 +1111,10 @@ TEST_CASE ("T23 a spike's memory goes back to the system, and comes again when a
   const MEMCTX_POOL_STATS idle = pool ();
   MEMCTX *low = memctx_create (nullptr, "low", MEMCTX_GENERAL, nullptr);
   MEMCTX *g = memctx_create (nullptr, "spike", MEMCTX_GENERAL, nullptr);
-  MEMCTX *r = memctx_create (nullptr, "spike_row", MEMCTX_ROW, nullptr);
+  MEMCTX *r = memctx_create (nullptr, "spike_row", MEMCTX_ARENA, nullptr);
   REQUIRE ((low != nullptr && g != nullptr && r != nullptr));
 
-  /* a spike: 96 MiB of GENERAL blocks and 32 MiB of ROW blocks, all written */
+  /* a spike: 96 MiB of GENERAL blocks and 32 MiB of ARENA blocks, all written */
   std::vector<char *> runs;
   for (int i = 0; i < 96; i++)
     {
@@ -1154,7 +1146,7 @@ TEST_CASE ("T23 a spike's memory goes back to the system, and comes again when a
   memctx_thread_release (&tl_state);
   const MEMCTX_POOL_STATS low_tide = pool ();
   CHECK (low_tide.resident_bytes <= (size_t) 16 << 20);
-  /* the segments left with nothing of the server's are retired, GENERAL and ROW alike: their memory and their place
+  /* the segments left with nothing of the server's are retired, GENERAL and ARENA alike: their memory and their place
    * in the commit count go, their addresses stay (no address goes back to the system) */
   CHECK (low_tide.retires > high.retires);
   CHECK (low_tide.unmaps == high.unmaps);
@@ -1169,15 +1161,15 @@ TEST_CASE ("T23 a spike's memory goes back to the system, and comes again when a
    * be mapped there to read any more) */
   const uint64_t refused = memctx_foreign_free_count ();
   const int checks = g_check_failed.load ();
-  memctx_free (top_row);	/* a row value: nothing to do */
-  CHECK (memctx_is_row_ptr (top_row));
-  CHECK (memctx_foreign_free_count () == refused);
+  memctx_free (top_row);	/* an arena's address: refused, counted */
+  CHECK (is_arena_ptr (top_row));
+  CHECK (memctx_foreign_free_count () == refused + 1);
   CHECK_FALSE (memctx_ptr_is_live (&tl_state, top_general));
   CHECK_FALSE (memctx_free_checked (&tl_state, top_general));	/* a GENERAL address: refused, counted */
   CHECK (memctx_realloc_ptr (top_general, 64) == nullptr);
-  CHECK (memctx_foreign_free_count () == refused + 2);
+  CHECK (memctx_foreign_free_count () == refused + 3);
 #if !defined (NDEBUG)
-  CHECK (g_check_failed.load () == checks + 2);
+  CHECK (g_check_failed.load () == checks + 3);
 #else
   CHECK (g_check_failed.load () == checks);
 #endif
@@ -1201,7 +1193,7 @@ TEST_CASE ("T23 a spike's memory goes back to the system, and comes again when a
   /* give and take at random, with trims in between: a block a thread holds never loses its memory (a write to one
    * that did would end the test, or lose its bytes) */
   std::mt19937 rng (4924474677u);
-  MEMCTX *rr = memctx_create (nullptr, "mix_row", MEMCTX_ROW, nullptr);
+  MEMCTX *rr = memctx_create (nullptr, "mix_row", MEMCTX_ARENA, nullptr);
   REQUIRE (rr != nullptr);
   std::vector<size_t> sizes (runs.size (), BYPASS - 4096);
   for (char *p:runs)
@@ -1271,7 +1263,7 @@ TEST_CASE ("T23 a spike's memory goes back to the system, and comes again when a
   memctx_thread_trim_slow (&tl_state);
   /* nothing held: nothing of the server's is left in the pool */
   CHECK (pool ().resident_bytes == 0);
-  /* (a ROW segment of its own, T16's, stays mapped whatever happens: it was there before the spike too) */
+  /* (an ARENA segment of its own, T16's, stays mapped whatever happens: it was there before the spike too) */
   CHECK (pool ().mapped_bytes - pool ().free_bytes == idle.mapped_bytes - idle.free_bytes);
   clean_thread ();
 }
@@ -1281,7 +1273,7 @@ TEST_CASE ("D1 debug checks", "[contract]")
 {
   backend ();
   MEMCTX *g = memctx_create (nullptr, "g", MEMCTX_GENERAL, nullptr);
-  MEMCTX *r = memctx_create (g, "r", MEMCTX_ROW, nullptr);
+  MEMCTX *r = memctx_create (g, "r", MEMCTX_ARENA, nullptr);
   REQUIRE ((g && r));
 
   /* double free */
@@ -1304,7 +1296,7 @@ TEST_CASE ("D1 debug checks", "[contract]")
   memctx_free (s + 16);
   CHECK (g_check_failed == before + 2);
 
-  /* rewound row bytes are poisoned */
+  /* rewound arena bytes are poisoned */
   char *v = (char *) memctx_alloc (r, 64);
   memset (v, 0x11, 64);
   memctx_reset (r);
@@ -1329,8 +1321,10 @@ TEST_CASE ("D1 debug checks", "[contract]")
   CHECK (memctx_debug_bypass_count () == bypass_before + 1);
   memctx_free (big);
 
-  /* deleting the current context */
-  MEMCTX *saved = memctx_thread_switch (&tl_state, r);
+  /* deleting the current context (a GENERAL one: an arena is never current) */
+  MEMCTX *w = memctx_create (g, "w", MEMCTX_GENERAL, nullptr);
+  REQUIRE (w != nullptr);
+  MEMCTX *saved = memctx_thread_switch (&tl_state, w);
   CHECK (saved == nullptr);
   memctx_delete (g);
   CHECK (g_check_failed == before + 4);

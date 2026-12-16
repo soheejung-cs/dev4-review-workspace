@@ -3,15 +3,15 @@
  *
  * History: the first backend kept blocks in 64 KiB slots with their header inside, and merged free runs only when the
  * address range ran out.  A slot that had started a run then became the inside of a longer one, its "header" some
- * later value's bytes: a late free of a row value read them (found by the TLA+ model tla/base/memctx, D1 -- ROW runs
- * were then never merged), and so did a late free of a GENERAL chunk (PR#9229 review, r4924474585 -- the slot states
- * closed it).  The redesigned backend merges every block with its buddy the moment it goes back, ROW blocks
- * included, and needs no rule against it: what a block is, is written outside it (tla/base/memctx_buddy).
+ * later value's bytes: a late free of a bump pointer read them (found by the TLA+ model tla/base/memctx, D1 -- such
+ * runs were then never merged), and so did a late free of a GENERAL chunk (PR#9229 review, r4924474585 -- the slot
+ * states closed it).  The redesigned backend merges every block with its buddy the moment it goes back, ARENA
+ * blocks included, and needs no rule against it: what a block is, is written outside it (tla/base/memctx_buddy).
  *
- *   C1  [contract] ROW blocks merge like any others, and a late free of an old row value still does nothing: a row
- *       context's blocks (8 KiB .. 1 MiB) all given back, a row value of 600,000 bytes then lies over old values'
- *       addresses; filled with 0x01 bytes, a late free of every old value neither fails a check nor is counted, and
- *       the new value's bytes are unchanged
+ *   C1  [contract] ARENA blocks merge like any others, and a free of an old arena pointer is refused by its page
+ *       whatever lies there now: an arena's blocks (8 KiB .. 1 MiB) all given back, a request of 600,000 bytes of
+ *       the next arena then lies over the old addresses; filled with 0x01 bytes, a free of every old address is
+ *       refused and counted (a debug build stops at each), nothing is read, and the new bytes are unchanged
  *   C2  [contract] GENERAL blocks merge at their release: 64 blocks of 32 KiB given back leave no free block of that
  *       order where they were, and a chunk of 100,000 bytes (128 KiB) lies over old chunks' addresses
  *   C3  [contract] (PR#9229 review, r4924474585) a late free, a liveness test and a realloc of an old chunk's address
@@ -132,40 +132,40 @@ static unsigned char *g_merged;	/* C2's chunk over old chunks, kept for C3 */
 static char *g_stale;		/* an old chunk's address inside it */
 static const size_t MERGED_SIZE = 100000;
 
-TEST_CASE ("C1 ROW blocks merge, and a late free of an old row value stays a no-op", "[contract]")
+TEST_CASE ("C1 ARENA blocks merge, and a free of an old arena pointer is refused by its page", "[contract]")
 {
   backend ();
   g_check_failed = 0;
 
-  MEMCTX *row = memctx_create (nullptr, "row", MEMCTX_ROW, nullptr);
-  REQUIRE (row != nullptr);
+  MEMCTX *arena = memctx_create (nullptr, "arena", MEMCTX_ARENA, nullptr);
+  REQUIRE (arena != nullptr);
   std::vector<char *> olds;
-  while (memctx_mem_allocated (row, false) < ((size_t) 4 << 20))
+  while (memctx_mem_allocated (arena, false) < ((size_t) 4 << 20))
     {
-      char *v = (char *) memctx_alloc (row, 16000);
+      char *v = (char *) memctx_alloc (arena, 16000);
       REQUIRE (v != nullptr);
-      memcpy (v, "old row value", 14);
+      memcpy (v, "old arena data", 15);
       olds.push_back (v);
     }
   REQUIRE (olds.size () > 200);
   /* every block back to the pool (thread cache 0), each merging with its buddy on the way */
-  memctx_delete (row);
+  memctx_delete (arena);
   CHECK (tl_state.cached_bytes == 0);
   for (int o = 1; o < MEMCTX_MAX_ORDER; o++)
     {
       INFO ("order " << o);
-      CHECK (memctx_hook_free_blocks (MEMCTX_ROW, o) == 0);	/* all merged up to whole units */
+      CHECK (memctx_hook_free_blocks (MEMCTX_ARENA, o) == 0);	/* all merged up to whole units */
     }
 
-  /* row values above a block: each a 1 MiB block of its own, which lies where merged smaller ones were */
-  row = memctx_create (nullptr, "row2", MEMCTX_ROW, nullptr);
-  REQUIRE (row != nullptr);
+  /* requests above a block: each a 1 MiB block of its own, which lies where merged smaller ones were */
+  arena = memctx_create (nullptr, "arena2", MEMCTX_ARENA, nullptr);
+  REQUIRE (arena != nullptr);
   const size_t big_size = 600000;
   std::vector<unsigned char *> bigs;
   size_t covered = 0;
   for (int i = 0; i < 8; i++)
     {
-      unsigned char *big = (unsigned char *) memctx_alloc (row, big_size);
+      unsigned char *big = (unsigned char *) memctx_alloc (arena, big_size);
       REQUIRE (big != nullptr);
       memset (big, 0x01, big_size);	/* the first backend read a header naming GENERAL from these bytes */
       bigs.push_back (big);
@@ -176,12 +176,15 @@ TEST_CASE ("C1 ROW blocks merge, and a late free of an old row value stays a no-
     }
   CHECK (covered > 0);
 
-  /* every old row value: its page still says ROW, and its late free does nothing and counts nothing */
+  /* every old address: its page still says ARENA, and its free is refused and counted -- nothing of the memory is
+   * read, so nothing of what lies there now is taken for a chunk */
   const uint64_t refused = memctx_foreign_free_count ();
   int bad = 0;
   for (char *v:olds)
     {
-      if (!memctx_is_row_ptr (v))
+      const int page = memctx_ptr_page (v);
+
+      if (page == MEMCTX_PAGE_OUTSIDE || (page & MEMCTX_PAGE_ARENA) == 0)
 	{
 	  bad++;
 	  continue;
@@ -190,13 +193,19 @@ TEST_CASE ("C1 ROW blocks merge, and a late free of an old row value stays a no-
       CHECK_FALSE (memctx_free_checked (&tl_state, v));
     }
   CHECK (bad == 0);
+  CHECK (memctx_foreign_free_count () == refused + 2 * olds.size ());
+#if !defined (NDEBUG)
+  CHECK (g_check_failed == (int) (2 * olds.size ()));
+  CHECK (g_last_check == "a free of a closed arena's pointer: it left its operator");
+#else
   CHECK (g_check_failed == 0);
-  CHECK (memctx_foreign_free_count () == refused);
+#endif
+  g_check_failed = 0;
   for (unsigned char *big:bigs)
     {
       CHECK (all_ones (big, big_size));
     }
-  memctx_delete (row);
+  memctx_delete (arena);
 }
 
 TEST_CASE ("C2 GENERAL blocks merge at their release", "[contract]")

@@ -522,7 +522,7 @@ TEST_CASE ("Q8 a lazy context is set up at its first use", "[contract]")
   /* a child under it */
   MEMCTX lazy2;
   REQUIRE (memctx_init_lazy (&lazy2, "exec", MEMCTX_GENERAL, nullptr) == NO_ERROR);
-  MEMCTX *child = memctx_create (&lazy2, "scan", MEMCTX_ROW, nullptr);
+  MEMCTX *child = memctx_create (&lazy2, "scan", MEMCTX_ARENA, nullptr);
   REQUIRE (child != nullptr);
   CHECK (lazy2.serial != 0);
   CHECK (child->parent == &lazy2);
@@ -665,9 +665,9 @@ TEST_CASE ("D2 debug: live chunks counted, misuse reported", "[contract]")
   CHECK (req->debug_live == 1);
 
   /* a window left switched at the end */
-  MEMCTX *row = memctx_create (req, "row", MEMCTX_ROW, nullptr);
-  REQUIRE (row != nullptr);
-  (void) memctx_thread_switch (&tl_state, row);
+  MEMCTX *window = memctx_create (req, "window", MEMCTX_GENERAL, nullptr);
+  REQUIRE (window != nullptr);
+  (void) memctx_thread_switch (&tl_state, window);
   const int before = g_check_failed;
   CHECK (memctx_request_end (nullptr));
   CHECK (g_check_failed == before + 1);

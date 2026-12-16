@@ -1,5 +1,5 @@
 {
- "name": "CBRD-28848 3단계 요청 구간(SA) — db_private_alloc/free/realloc·db_clear_private_heap 를 실제 memory_context.c·lea 와 함께: 구간 안은 요청 컨텍스트(1MiB 초과는 lea, lea_dirty), 끝에 reset(세대 +1)과 dirty 일 때만 lea clear, 메서드 호출(EXIT_SERVER_IN_METHOD_CALL)의 안쪽 enter/exit 는 깊이 2→1 로 바깥 요청을 reset 하지 않음, 요청 끝 뒤 free no-op·realloc 거절(카운터), memctx_request_context=no 면 lea, 창 안의 base 전환",
+ "name": "CBRD-28848 3단계 요청 구간(SA) — db_private_alloc/free/realloc·db_clear_private_heap 를 실제 memory_context.c·lea 와 함께: 구간 안은 요청 컨텍스트(1MiB 초과는 lea, lea_dirty), 끝에 reset(세대 +1)과 dirty 일 때만 lea clear, 메서드 호출(EXIT_SERVER_IN_METHOD_CALL)의 안쪽 enter/exit 는 깊이 2→1 로 바깥 요청을 reset 하지 않음, 요청 끝 뒤 free no-op·realloc 거절(카운터), memctx_request_context=no 면 lea, 전환된 창(캐시 컨텍스트) 안에서 요청 값의 realloc 은 창으로 가지 않음",
  "file": "src/base/memory_context.c",
  "mode": "sa",
  "seams": [
@@ -15,7 +15,8 @@
  "requires": [
   "memctx_request_begin",
   "memctx_request_end",
-  "memctx_switch_to_base"
+  "memctx_thread_base",
+  "MEMCTX_ARENA"
  ],
  "watch": [
   "src/base/memory_context.h",
@@ -34,7 +35,9 @@
   "verified": [
    "f0b900905 release 5/5 PASS, debug 5/5 PASS",
    "7c7e5dae9(CBRD-28848-fix, PR#9229 리뷰 대응: 집계·한도 ab1291e0b + 낭비 7c7e5dae9) release·debug PASS (MEMCTX_CONFIG 에서 request_max_chunk 가 빠져 초기화식만 고침)",
-   "8933f977c(재설계 백엔드): release 5/5 · debug 5/5 PASS"
+   "8933f977c(재설계 백엔드): release 5/5 · debug 5/5 PASS",
+   "0d05b3f47(행 창 제거: 8b4677687 질의 쪽 + 0d05b3f47 할당기 쪽, MEMCTX_ROW → MEMCTX_ARENA) release·debug 빌드 트리 플래그: S1~S5 release 5/5 · debug 5/5 PASS(S5 는 새 계약: 전환된 창 안의 realloc)"
   ]
- }
+ },
+ "note": " [2026-12-16 행 창 제거, 엔진 CBRD-28848-rw 8b4677687·0d05b3f47] 범프 종류는 닫힌 아레나 하나(MEMCTX_ROW → MEMCTX_ARENA, MEMCTX_FLAG_CLOSED·row_base·last_alloc 삭제)다 — requires 에 MEMCTX_ARENA 를 넣어 그 이전 리비전에는 적용하지 않는다."
 }

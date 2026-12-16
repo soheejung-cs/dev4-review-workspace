@@ -17,7 +17,9 @@
  *   S3  [contract] after the request: db_private_free () of its pointer does nothing (counted), db_private_realloc ()
  *       refuses it (NULL, ER_OUT_OF_VIRTUAL_MEMORY, counted)
  *   S4  [contract] memctx_request_context=no: the bracket takes the private heap, as before
- *   S5  [contract] the base inside a window: memctx_switch_to_base () takes the request context, not the row's
+ *   S5  [contract] a switched window (a cache's context): db_private_alloc () takes the window's context; a request
+ *       value resized while the window is current stays in the request context, and one grown past
+ *       memctx_bypass_size moves to the private heap -- neither ends up in the window
  *
  * Real code: memory_context.c (unit under test, SA: one process-wide thread state), memory_alloc.c, lea_heap.c
  * (+ malloc_2_8_3.c).  Faked: db_is_utility_thread () (false), db_on_server, memctx_check_failed () (counts),
@@ -289,26 +291,43 @@ TEST_CASE ("S4 memctx_request_context=no keeps the private heap", "[contract]")
   CHECK (g_check_failed == 0);
 }
 
-TEST_CASE ("S5 the base inside a row window is the request context", "[contract]")
+TEST_CASE ("S5 a request value resized inside a switched window does not end up in the window", "[contract]")
 {
   setup ();
   enter_server ();
   MEMCTX *req = memctx_Sa_thread.request;
   REQUIRE (req != nullptr);
-  MEMCTX *row = memctx_create (req, "row", MEMCTX_ROW, NULL);
-  REQUIRE (row != nullptr);
-  MEMCTX *saved = memctx_thread_switch (&memctx_Sa_thread, row);
-  void *in_row = db_private_alloc (NULL, 64);
-  REQUIRE (in_row != nullptr);
-  CHECK (memctx_ptr_context (&memctx_Sa_thread, in_row) == row);
-  MEMCTX *window = memctx_switch_to_base (NULL);
-  CHECK (window == row);
-  void *kept = db_private_alloc (NULL, 64);
+  /* the request's value, made before the window is switched */
+  char *kept = (char *) db_private_alloc (NULL, 64);
+  REQUIRE (kept != nullptr);
+  memset (kept, 0x4b, 64);
+  CHECK (memctx_ptr_context (&memctx_Sa_thread, kept) == req);
+
+  /* a window, as memoize and the subquery cache switch one while they copy what they keep */
+  MEMCTX *window = memctx_create (req, "window", MEMCTX_GENERAL, NULL);
+  REQUIRE (window != nullptr);
+  MEMCTX *saved = memctx_thread_switch (&memctx_Sa_thread, window);
+  CHECK (saved == req);
+  void *in_window = db_private_alloc (NULL, 64);
+  REQUIRE (in_window != nullptr);
+  CHECK (memctx_ptr_context (&memctx_Sa_thread, in_window) == window);
+  const size_t window_bytes = memctx_mem_allocated (window, false);
+
+  /* resized where it lives: in the request context, whatever is current */
+  kept = (char *) db_private_realloc (NULL, kept, 4000);
   REQUIRE (kept != nullptr);
   CHECK (memctx_ptr_context (&memctx_Sa_thread, kept) == req);
-  (void) memctx_thread_switch (&memctx_Sa_thread, window);
+  CHECK ((unsigned char) kept[63] == 0x4b);
+  /* past memctx_bypass_size: to the base, whose context refuses the size -- the private heap */
+  kept = (char *) db_private_realloc (NULL, kept, BYPASS + 1);
+  REQUIRE (kept != nullptr);
+  CHECK_FALSE (memctx_owns_ptr (kept));
+  CHECK ((unsigned char) kept[63] == 0x4b);
+  CHECK (memctx_mem_allocated (window, false) == window_bytes);
+  CHECK (memctx_Sa_thread.current == window);
+
   (void) memctx_thread_switch (&memctx_Sa_thread, saved);
-  memctx_delete (row);
+  memctx_delete (window);
   db_private_free (NULL, kept);
   exit_server ();
   CHECK (g_check_failed == 0);

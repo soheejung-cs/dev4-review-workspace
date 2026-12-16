@@ -875,10 +875,10 @@ TEST_CASE ("B11 the blocks kept outside contexts count in the server's work memo
   memctx_pool_stats (&pool0);
   /* what the thread and the pool have free with its pages: already in S, and taken before fresh memory */
   const int64_t idle0 = (int64_t) (tl_state.cached_bytes + pool0.resident_bytes);
-  MEMCTX *ctx = memctx_create (nullptr, "B11", MEMCTX_ROW, nullptr);
+  MEMCTX *ctx = memctx_create (nullptr, "B11", MEMCTX_ARENA, nullptr);
   REQUIRE (ctx != nullptr);
 
-  /* 2 MiB of row blocks: past the thread's cache (256 KiB here), so most of them go to the pool at the reset */
+  /* 2 MiB of arena blocks: past the thread's cache (256 KiB here), so most of them go to the pool at the reset */
   for (int i = 0; i < 2048; i++)
     {
       REQUIRE (memctx_alloc (ctx, 1024) != nullptr);
@@ -971,7 +971,7 @@ TEST_CASE ("L2 calloc_large is zeroed, and writes only where it must", "[contrac
 {
   backend ();
   flush ();
-  MEMCTX *ctx = memctx_create (nullptr, "L2", MEMCTX_ROW, nullptr);
+  MEMCTX *ctx = memctx_create (nullptr, "L2", MEMCTX_ARENA, nullptr);
   REQUIRE (ctx != nullptr);
   /* a size no case before this one took: a segment fresh from the system, whose pages read zero as they are --
    * none of them is written (a large table costs the pages its rows touch) */
@@ -1029,7 +1029,7 @@ TEST_CASE ("L3 reset and delete free what is left", "[contract]")
   flush ();
   const size_t t0 = tl_state.mem_allocated;
   const size_t s0 = memctx_server_mem_allocated ();
-  MEMCTX *row = memctx_create (nullptr, "L3", MEMCTX_ROW, nullptr);
+  MEMCTX *row = memctx_create (nullptr, "L3", MEMCTX_ARENA, nullptr);
   REQUIRE (row != nullptr);
   (void) memctx_alloc (row, 64);
   const size_t blocks = memctx_mem_allocated (row, false);

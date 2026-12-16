@@ -1,4 +1,4 @@
-/* ---- memory_context.row_coalesce hooks: the pool's state, reached from the test (same TU) ---- */
+/* ---- memory_context.coalesce hooks: the pool's state, reached from the test (same TU) ---- */
 INT64
 memctx_hook_refusals (void)
 {

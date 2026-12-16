@@ -1,0 +1,13 @@
+diff --git a/src/base/memory_context.c b/src/base/memory_context.c
+index 76a4d7e3d..4565b5bdc 100644
+--- a/src/base/memory_context.c
++++ b/src/base/memory_context.c
+@@ -3610,7 +3610,7 @@ memctx_free_routed_slow (MEMCTX_THREAD * ts, void *ptr)
+     {
+       /* bump memory, held or not, this thread's or another's: the page says so for as long as the backend has the
+        * address, and nothing of the block or of its head is read */
+-      memctx_refused ("a free of a closed arena's pointer: it left its operator", ptr);
++      /* mutation: the free passes, not refused and not counted */
+       return 0;
+     }
+   if (!MEMCTX_PAGE_IS_HELD (page))

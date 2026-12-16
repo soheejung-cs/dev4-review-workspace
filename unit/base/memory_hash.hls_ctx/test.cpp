@@ -1,8 +1,8 @@
 /*
- * CBRD-28848 phase 2 -- the hash list scan's table on a row context (src/base/memory_hash.c mht_create_hls /
+ * CBRD-28848 phase 2 -- the hash list scan's table on a closed arena (src/base/memory_hash.c mht_create_hls /
  * mht_hls_alloc / mht_destroy_hls, with src/base/memory_context.c; server mode).
  *
- *   H1 [contract] with the execution context as parent: the table takes a row context under it, its slot array is a
+ *   H1 [contract] with the execution context as parent: the table takes a closed arena under it, its slot array is a
  *      zeroed large chunk of that context, entries are bumped from it (16 byte aligned, inside the range), an entry
  *      above memctx_bypass_size takes a large chunk; put/get see every entry; destroy deletes the context at once
  *      (the thread's live contexts and bytes back to the parent's)
@@ -68,7 +68,15 @@ entry (MHT_HLS_TABLE * ht, size_t payload, unsigned char fill)
   return e;
 }
 
-TEST_CASE ("H1 the table on a row context under the execution's", "[contract]")
+/* whether an address lies in an ARENA segment: its page says so, nothing of the address is read */
+static bool
+is_arena_ptr (const void *p)
+{
+  const int page = memctx_ptr_page (p);
+  return page != MEMCTX_PAGE_OUTSIDE && (page & MEMCTX_PAGE_ARENA) != 0;
+}
+
+TEST_CASE ("H1 the table on a closed arena under the execution's context", "[contract]")
 {
   backend ();
   MEMCTX exec;
@@ -80,14 +88,14 @@ TEST_CASE ("H1 the table on a row context under the execution's", "[contract]")
   MHT_HLS_TABLE *ht = mht_create_hls ("Hash List Scan", 100000, NULL, NULL, &exec);
   REQUIRE (ht != nullptr);
   REQUIRE (ht->memctx != nullptr);
-  CHECK (ht->memctx->kind == MEMCTX_ROW);
+  CHECK (ht->memctx->kind == MEMCTX_ARENA);
   CHECK (ht->memctx->parent == &exec);
   CHECK (ht->heap_id == 0);
   CHECK (tl_state.live_contexts == live0 + 1);
   /* the slot array: a zeroed large chunk of the table's context -- a block of the backend's own (no malloc), from a
-   * GENERAL segment though the context is a ROW one, the array at the block's first byte */
+   * GENERAL segment though the context is an ARENA one, the array at the block's first byte */
   CHECK (memctx_owns_ptr (ht->table));
-  CHECK (!memctx_is_row_ptr (ht->table));
+  CHECK (!is_arena_ptr (ht->table));
   CHECK (((uintptr_t) ht->table % MEMCTX_PAGE_SIZE) == 0);
   CHECK (ht->memctx->large_blocks != nullptr);
   size_t nonempty = 0;
@@ -98,7 +106,7 @@ TEST_CASE ("H1 the table on a row context under the execution's", "[contract]")
   CHECK (nonempty == 0);
   CHECK (memctx_mem_allocated (ht->memctx, false) >= (size_t) ht->size * sizeof (MHT_HLS_SLOT));
 
-  /* entries: bumped from the row context; one above the bypass threshold takes a large chunk */
+  /* entries: bumped from the arena; one above the bypass threshold takes a large chunk */
   unsigned int keys[200];
   for (int i = 0; i < 200; i++)
     {
@@ -112,7 +120,7 @@ TEST_CASE ("H1 the table on a row context under the execution's", "[contract]")
   MHT_HLS_ENTRY *big = entry (ht, 2 * MIB, 0x77);
   REQUIRE (big != nullptr);
   CHECK (memctx_owns_ptr (big));	/* a dedicated segment of the backend's, not malloc's */
-  CHECK (!memctx_is_row_ptr (big));
+  CHECK (!is_arena_ptr (big));
   REQUIRE (mht_put_hls (ht, &keys[0], big) != nullptr);
 
   MHT_HLS_ENTRY *last = nullptr, *e = mht_get_hls (ht, &keys[0], &last);
