@@ -8,16 +8,23 @@ tests/test_rule_ids.py 가 둘이 같은지 본다.
 
   ID 꼴     접두(대문자 2~6) [-하위(대문자 1~2)] -번호(1~3자리) [.소수]   예) MEM-03, MEAS-R-26, APX-A-01, PRIO-04.5, INV-1
             또는 대문자 1개 + 번호 2~3자리                                 예) A01 (17장 안티패턴 표)
-  축(axis)  번호 앞 부분: MEAS-R-26 → MEAS-R, APX-A-01 → APX-A, A01 → A, PRIO-04.5 → PRIO
+            또는 SEI CERT: 범주 3글자 + 두 자리 + 언어 접미 -C|-CPP        예) EXP34-C, MEM30-C, EXP54-CPP (rules/보안코딩-CERT-규칙.md)
+  축(axis)  번호 앞 부분: MEAS-R-26 → MEAS-R, APX-A-01 → APX-A, A01 → A, PRIO-04.5 → PRIO. CERT ID 는 모두 축 'CERT' —
+            성능규칙집의 MEM·INT 축과 섞이지 않게(CERT 행은 팩의 축 주입이 아니라 preamble 조건부 주입으로 들어간다, pipeline.n_review_request)
   판정 행   `| <ID 칸> | …` 로 시작하는 표 행. ID 칸이 `BR-04/A59` 처럼 둘이면 둘 다 그 행의 ID 다.
 """
 import re
 from typing import Iterable, List, Optional, Set
 
-ID_PATTERN = r'^(?:[A-Z]{2,6}(?:-[A-Z]{1,2})?-\d{1,3}(?:\.\d+)?|[A-Z]\d{2,3})$'
+ID_PATTERN = r'^(?:[A-Z]{2,6}(?:-[A-Z]{1,2})?-\d{1,3}(?:\.\d+)?|[A-Z]\d{2,3}|[A-Z]{3}\d{2}-(?:C|CPP))$'
+# SEI CERT C/C++ 규칙·권고 ID(EXP34-C, EXP54-CPP) — 사용자 승인 2026-12-16(반성-및-제안 §7-1). 자바 판(-J) 등 다른 접미는 받지 않는다
+CERT_RE = re.compile(r'^[A-Z]{3}\d{2}-(?:C|CPP)$')
 ID_RE = re.compile(ID_PATTERN)
 # 문장 속 인용을 찾는 꼴. 한 글자 꼴(A01)은 줄 번호 표기(L26)와 겹치므로 여기서는 찾지 않는다 — 그 꼴은 판정 행의 ID 칸으로만 안다
 _MENTION_RE = re.compile(r'\b([A-Z]{2,6}(?:-[A-Z]{1,2})?-\d{1,3}(?:\.\d+)?)(?![\d.]*\d)')
+# 문장 속 CERT 인용(EXP34-C, EXP54-CPP) — 앞뒤가 영숫자가 아니어야 한다(EXP34-CX 는 아니다). \b 를 쓰지 않는 것은
+# 한글 조사가 붙은 'EXP34-C를' 도 찾기 위해서다(파이썬 re 에서 한글은 \w 라 \b 가 서지 않는다)
+_CERT_MENTION_RE = re.compile(r'(?<![A-Za-z0-9])([A-Z]{3}\d{2}-(?:CPP|C))(?![A-Za-z0-9])')
 # 예전 판정기가 문장 속에서 알던 꼴 — 그 집합은 그대로 '아는 ID' 로 남긴다(전에 통과하던 finding 이 새로 거절되지 않게)
 _LEGACY_MENTION_RE = re.compile(r'\b([A-Z]{2,5}-\d{2})\b')
 _SPLIT_RE = re.compile(r'[/,\s]+')
@@ -28,7 +35,9 @@ def is_rule_id(s: str) -> bool:
 
 
 def axis(rule_id: str) -> str:
-    """번호 앞 부분 — 축 표의 이름. MEAS-R-26 → 'MEAS-R', A01 → 'A'."""
+    """번호 앞 부분 — 축 표의 이름. MEAS-R-26 → 'MEAS-R', A01 → 'A', EXP34-C → 'CERT'."""
+    if CERT_RE.match(rule_id or ''):
+        return 'CERT'
     m = re.match(r'^([A-Z]+(?:-[A-Z]{1,2})?)-?\d', rule_id)
     return m.group(1) if m else rule_id
 
@@ -56,7 +65,7 @@ def violated_axes(line: str) -> Set[str]:
 
 def known_ids(rules_text: str) -> Set[str]:
     """판정기가 아는 규칙 ID: rules/*.md 판정 행의 ID 전부(모든 꼴) + 문장 속 인용(예전 꼴과 새 꼴)."""
-    ids = set(_LEGACY_MENTION_RE.findall(rules_text)) | set(_MENTION_RE.findall(rules_text))
+    ids = set(_LEGACY_MENTION_RE.findall(rules_text)) | set(_MENTION_RE.findall(rules_text)) | set(_CERT_MENTION_RE.findall(rules_text))
     for line in rules_text.split('\n'):
         ids.update(row_ids(line))
     return ids

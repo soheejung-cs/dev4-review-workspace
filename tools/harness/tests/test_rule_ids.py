@@ -12,19 +12,25 @@ from tools.harness import context_pack as CP
 from tools.harness import rule_ids as RI
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-FORMS = ['MEM-03', 'ALLOC-02', 'MEAS-R-26', 'APX-A-01', 'APX-B-03', 'A01', 'A66', 'PRIO-04.5', 'INV-1', 'BTL-07', 'CHK-06', 'PHYS-07']
+FORMS = ['MEM-03', 'ALLOC-02', 'MEAS-R-26', 'APX-A-01', 'APX-B-03', 'A01', 'A66', 'PRIO-04.5', 'INV-1', 'BTL-07', 'CHK-06', 'PHYS-07',
+         'EXP34-C', 'EXP54-CPP']        # SEI CERT C·C++ (rules/보안코딩-CERT-규칙.md, 2026-12-16)
 
 
 class RuleIdTest(unittest.TestCase):
     def test_forms(self):
         for s in FORMS:
             self.assertTrue(RI.is_rule_id(s), s)
-        for s in ('BR-04/A59', 'MEM', 'mem-01', 'L2134', 'CBRD-27701', 'ID', '---'):
+        for s in ('BR-04/A59', 'MEM', 'mem-01', 'L2134', 'CBRD-27701', 'ID', '---', 'EXP34-J', 'EXP34-CX', 'EX34-C', 'EXP345-C'):
             self.assertFalse(RI.is_rule_id(s), s)
 
     def test_axis(self):
-        self.assertEqual([RI.axis(s) for s in ('MEAS-R-26', 'APX-A-01', 'A01', 'PRIO-04.5', 'MEM-03', 'INV-1')],
-                         ['MEAS-R', 'APX-A', 'A', 'PRIO', 'MEM', 'INV'])
+        self.assertEqual([RI.axis(s) for s in ('MEAS-R-26', 'APX-A-01', 'A01', 'PRIO-04.5', 'MEM-03', 'INV-1', 'MEM30-C', 'EXP54-CPP')],
+                         ['MEAS-R', 'APX-A', 'A', 'PRIO', 'MEM', 'INV', 'CERT', 'CERT'])   # CERT 는 성능 MEM 축과 섞이지 않는다
+
+    def test_cert_mentions(self):
+        known = RI.known_ids('| EXP34-C | NULL 역참조 |\n위반 MEM30-C를 본다 (EXP54-CPP). EXP34-CX 는 아니다')
+        self.assertTrue({'EXP34-C', 'MEM30-C', 'EXP54-CPP'} <= known)
+        self.assertNotIn('EXP34-CX', known)
 
     def test_row_ids(self):
         self.assertEqual(RI.row_ids('| BR-04/A59 | 문장 | 근거 |\n'), ['BR-04', 'A59'])
