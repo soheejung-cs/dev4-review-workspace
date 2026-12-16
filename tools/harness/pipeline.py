@@ -208,6 +208,12 @@ def n_review_request(c, a):
             open(os.path.join(c['out'], 'call_sites.md'), 'w', encoding='utf-8').write(_cs_md)
     except Exception as e:                       # 표가 없어도 리뷰는 돈다 — 실패는 로그로
         c['log'](f'call_sites: 건너뜀 ({e})')
+    # CERT 소절 — diff 가 메모리·정수·오류 경로를 건드릴 때만(사용자 결정 2026-12-16 Q3 "건드릴 때만 해", cert_scope.py)
+    from . import cert_scope as CS_CERT
+    _cert_md = CS_CERT.section(c.get('diff', ''))
+    if _cert_md:
+        open(os.path.join(c['out'], 'cert_scope.md'), 'w', encoding='utf-8').write(_cert_md)
+    c['log'](f"cert_scope: {'주입 ' + str(len(_cert_md)) + 'B' if _cert_md else '미주입(메모리·정수·오류 경로를 건드리지 않음)'}")
     head = f"""# review_request — PR #{c['pr']} {c['meta']['title']} ({c['meta']['headRefOid'][:9]}, {c['meta']['jira']})
 
 ## 지시 (리뷰용 + 설계용을 한 번에)
@@ -229,6 +235,7 @@ def n_review_request(c, a):
 ## 의무 항목 (매 리뷰 확인)
 {mand}
 
+{_cert_md}
 ## 자동 finding (perf_claims)
 ```json
 {json.dumps(auto, ensure_ascii=False, indent=1)}

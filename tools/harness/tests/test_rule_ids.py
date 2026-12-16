@@ -68,7 +68,7 @@ class RuleIdTest(unittest.TestCase):
     def test_known_ids_real_rules(self):
         txt = ''.join(open(os.path.join(ROOT, 'rules', f), encoding='utf-8').read() for f in os.listdir(os.path.join(ROOT, 'rules')) if f.endswith('.md'))
         known = RI.known_ids(txt)
-        for s in ('MEAS-R-26', 'A01', 'PRIO-04.5', 'APX-A-01', 'INV-1', 'BTL-01', 'A59', 'COH-04'):
+        for s in ('MEAS-R-26', 'A01', 'PRIO-04.5', 'APX-A-01', 'INV-1', 'BTL-01', 'A59', 'COH-04', 'EXP34-C', 'MEM30-C', 'EXP54-CPP'):
             self.assertIn(s, known)
         self.assertNotIn('L2134', known)
 
