@@ -222,6 +222,37 @@ qo_classify (PT_NODE *attr)
     }
 }
 
+/* query_planner.c qo_operand_value () (CBRD-29002, PR#9326) -- the branches these trees reach: a constant or a host
+ * variable in range. The trees hold no cast, so the casts the real body strips and the cast of a constant it computes
+ * (into buf) do not arise; a base revision without the function never calls this. */
+DB_VALUE *
+qo_operand_value (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *column, DB_VALUE *buf)
+{
+  (void) column;
+  (void) buf;
+  if (node == NULL)
+    {
+      return NULL;
+    }
+  switch (qo_classify (node))
+    {
+    case PC_HOST_VAR:
+    {
+      int idx = node->info.host_var.index;
+
+      if (parser->host_variables == NULL || idx < 0 || idx >= parser->host_var_count + parser->auto_param_count)
+	{
+	  return NULL;
+	}
+      return &parser->host_variables[idx];
+    }
+    case PC_CONST:
+      return &node->info.value.db_value;
+    default:
+      return NULL;
+    }
+}
+
 /* system_parameter.c: prm_get_bool_value (PRM_ID_ER_LOG_DEBUG) is inline over this array (cs mode);
  * only that entry is read on this path. Off unless a case turns the per-check dump on. */
 SYSPRM_PARAM prm_Def[PRM_LAST_ID + 1] = { };

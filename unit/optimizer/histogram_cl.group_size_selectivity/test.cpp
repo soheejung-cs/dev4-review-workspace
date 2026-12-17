@@ -167,6 +167,37 @@ qo_classify (PT_NODE *attr)
     }
 }
 
+/* query_planner.c qo_operand_value () (CBRD-29002, PR#9326) -- the branches these trees reach: a constant or a host
+ * variable in range. The trees hold no cast, so the casts the real body strips and the cast of a constant it computes
+ * (into buf) do not arise; a base revision without the function never calls this. */
+DB_VALUE *
+qo_operand_value (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *column, DB_VALUE *buf)
+{
+  (void) column;
+  (void) buf;
+  if (node == NULL)
+    {
+      return NULL;
+    }
+  switch (qo_classify (node))
+    {
+    case PC_HOST_VAR:
+    {
+      int idx = node->info.host_var.index;
+
+      if (parser->host_variables == NULL || idx < 0 || idx >= parser->host_var_count + parser->auto_param_count)
+	{
+	  return NULL;
+	}
+      return &parser->host_variables[idx];
+    }
+    case PC_CONST:
+      return &node->info.value.db_value;
+    default:
+      return NULL;
+    }
+}
+
 /* object_representation.c: a value image for bind_term_key -- the type and the 8 value bytes */
 int
 or_packed_value_size (const DB_VALUE *value, int collapse_null, int include_domain, int include_domain_classoids)
