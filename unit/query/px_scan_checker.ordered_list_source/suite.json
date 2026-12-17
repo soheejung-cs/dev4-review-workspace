@@ -1,0 +1,34 @@
+{
+ "name": "PR#9212 px_scan_checker 정렬된 list 판정 — parallel_scan::is_ordered_list_source () (ORDER BY·XASL_G_ORDER_ASKED·인덱스 스캔 순서 결과 = 정렬, CTE 는 비재귀 부분, 재귀 CTE 는 아님, 통과 BUILDLIST 는 입력 판정을 물려받음) 와 is_input_order_free () (HASHBUILD_PROC, 집계가 모두 순서 무관인 BUILDVALUE_PROC). [defect] 정렬된 피연산자를 둔 UNION ALL·ORDER SIBLINGS BY(connect_by_ptr->orderby_list)는 정렬로 보지 않음",
+ "file": "src/query/parallel/px_scan/px_scan_checker.cpp",
+ "mode": "cs",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [],
+ "requires": [
+  "is_ordered_list_source"
+ ],
+ "watch": [
+  "src/query/parallel/px_scan/px_scan_checker.hpp",
+  "src/query/xasl.h",
+  "src/query/query_list.h",
+  "src/xasl/xasl_aggregate.hpp",
+  "src/xasl/xasl_analytic.hpp",
+  "src/compat/db_function.hpp"
+ ],
+ "fakes": "가짜 없음 — 두 판정과 그 보조(is_scan_order_result·is_order_free_function·is_pass_through_list)는 모두 실제 코드다. qfile_is_sort_list_covered 는 after_iscan_list 와 orderby_list 가 둘 다 있을 때만 불리는데 그때는 orderby_list 갈래가 먼저 참이라 닿지 않는다(stub 호출 0). XASL 은 xasl_generation.c 가 만드는 꼴: 노드 0 채움 뒤 option Q_ALL·scan_op_type S_SELECT·parallelism -1(regu_init (xasl_node &)), spec 0 채움 뒤 ACCESS_METHOD_SEQUENTIAL·num_parallel_threads -1(regu_spec_target_init), 파생 테이블 = TARGET_LIST spec 의 s.list_node.xasl_node, UNION = UNION_PROC proc.union_.left/right(UNION DISTINCT 는 option Q_DISTINCT), CTE = CTE_PROC proc.cte.non_recursive_part/recursive_part, 계층 질의 = connect_by_ptr 에 CONNECTBY_PROC, ORDER SIBLINGS BY 는 pt_to_connect_by () 가 블록의 orderby_list 를 connect_by_ptr->orderby_list 로 옮기고 블록 쪽을 NULL 로 둔다(xasl_generation.c 18922-18926). 정렬 목록(SORT_LIST)은 NULL 아님만 본다. 두 판정은 base 89c0e7a6e 에 없어 hooks.cpp 의 대체 템플릿(unitseam_absent)이 -1 을 돌려준다 — base 에서는 전 케이스 FAIL(신설 코드, 비교 없음). XASL_G_ORDER_ASKED 도 PR 신설이라 test.cpp 가 base 에서만 0x8 로 정의한다.",
+ "origin": {
+  "pr": "CUBRID/cubrid#9212",
+  "finding": "g4-union-all-not-ordered-source (px_scan_checker.cpp:311) — 리뷰 절차 3-1(c)·(b)",
+  "reviewed_head": "f0f8b4cd2",
+  "base": "89c0e7a6e",
+  "date": "2026-12-17",
+  "verified": [
+   "head f0f8b4cd2 15/15 PASS(계약 13 + [defect] 2 재현), stub 호출 0",
+   "base 89c0e7a6e 0/15 — 두 판정이 없음(hooks -1): 신설 코드라 base 비교 없음",
+   "변이(head + fix.diff: UNION_PROC 이고 Q_DISTINCT 아니면 left||right 재귀, connect_by_ptr->orderby_list 도 정렬 근거) → [defect] 2건만 FAIL, 계약 13건 PASS 유지"
+  ]
+ },
+ "note": "도달성은 메인 세션이 PR head CS 서버에서 확인(INSERT … SELECT 의 AUTO_INCREMENT 순서가 정렬 순서와 다름). 이 suite 는 판정 함수의 입력 꼴만 본다 — 실제 호출자(:1420 의 is_input_order_free, :1517·:1566 의 is_ordered_list_source, query_graph.c:1572 의 scan_is_ordered_list_source)와 xasl_generation.c 의 UNION·CONNECT BY 배치가 바뀌면 손으로 다시 돌린다. 결함이 고쳐지면 [defect] 2건이 FAIL 하므로 그 커밋을 defects_fixed_in 에 적는다."
+}
