@@ -1,0 +1,21 @@
+{
+ "name": "CBRD-29137 histogram_sampler_sr.cpp -- a string/bit value whose key is over 1024 bytes is counted, not sampled (extract<std::string>); build_blob () keeps MCVs + buckets = non-null rows; the sample NDV takes the left-out values as singletons; merge_peers () sums too_wide_rows and the offered counts",
+ "requires": ["HISTOGRAM_MAX_SAMPLE_VALUE_BYTES"],
+ "file": "src/optimizer/histogram/histogram_sampler_sr.cpp",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "extra": ["src/storage/statistics_ndv.c", "src/optimizer/histogram/histogram_builder.cpp"],
+ "test": "test.cpp",
+ "watch": [
+  "src/optimizer/histogram/histogram_builder.hpp",
+  "src/optimizer/histogram/histogram_builder.cpp",
+  "src/optimizer/histogram/histogram_reader.hpp",
+  "src/optimizer/histogram/histogram_reader.cpp",
+  "src/optimizer/histogram/histogram_bucketizer.hpp",
+  "src/optimizer/histogram/reservoir_sampler.hpp",
+  "src/storage/statistics_ndv.c"
+ ],
+ "fakes": "db_private_alloc/free/realloc(debug·release) -> malloc/free/realloc, db_value_domain_init -> db_make_char/varchar/varbit 이 쓰는 형·precision·is_null 부분만. 나머지는 진짜: extract<std::string>·build_blob<std::string>·estimate_ndv_from_grouped·col_collector_t(hooks.cpp 래퍼), statistics_ndv.c·histogram_builder.cpp(--extra), HistogramReader(test.cpp #include). base(CBRD-29137 전)에서는 head 케이스가 HEAD 거짓으로 FAIL 하는 것이 정상(B2 만 PASS).",
+ "origin": {"jira": "CBRD-29137", "pr": 9323, "finding": "harness-review 3-1(c) 자기 리뷰 계약", "date": "2026-12-17"}
+}
