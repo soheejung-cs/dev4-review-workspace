@@ -1,0 +1,13 @@
+{
+ "name": "CBRD-29129 histogram_sampler_sr.cpp group_counts () / histogram_bucketizer.hpp bucketize_sample () -- values moved, not copied: same groups and endpoints for strings longer than the SSO buffer, sample left empty",
+ "requires": ["group_counts"],
+ "file": "src/optimizer/histogram/histogram_sampler_sr.cpp",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "extra": [],
+ "test": "test.cpp",
+ "watch": ["src/optimizer/histogram/histogram_bucketizer.hpp"],
+ "fakes": "db_private_alloc/free/realloc(debug·release) -> malloc/free/realloc. 나머지는 진짜: group_counts<std::string>(hooks.cpp 래퍼), hist::bucketize_sample<std::string>(헤더).",
+ "origin": {"jira": "CBRD-29129", "finding": "harness-review 3-1(c) 계약 suite, PR#9313", "date": "2026-12-17"}
+}
