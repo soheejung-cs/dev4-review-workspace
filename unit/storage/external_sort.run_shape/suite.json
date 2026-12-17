@@ -1,0 +1,28 @@
+{
+ "name": "PR#9209(CBRD-28866) 메모리 안 정렬의 구간 모양 — sort_nk_few_runs () (신설: 이웃 약 1024쌍 표본의 방향 바뀜이 16번 이하면 '긴 구간 몇 개' = true, 정규화 키 정렬을 사양하고 비교기 병합으로) 와 sort_run_find () (변경: 첫 키와 같은 키들은 어느 방향 구간에도 속하고 처음 다른 쌍이 방향을 정한다 — 5,5,5,4,4,3 이 한 구간)",
+ "file": "src/storage/external_sort.c",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [],
+ "requires": [
+  "sort_run_find"
+ ],
+ "watch": [
+  "src/storage/external_sort.c",
+  "src/storage/external_sort.h"
+ ],
+ "fakes": "비교기만 가짜: hooks 가 SORT_REC.s.original.pageid 에 둔 int 키의 비교(cmp_fn 계약 <0/0/>0 — sort_param->cmp_fn 이 슬롯의 레코드를 비교하는 것과 같은 꼴), 호출 수와 읽은 슬롯 범위를 센다. 레코드 id(도착 순서)는 s.original.volid. 두 함수 모두 서버 자원·할당을 쓰지 않아 seam·stub 호출 0. sort_nk_few_runs 의 first 는 sort_nk_run_sort () 의 첫 루프와 같은 방법으로 구한다(-1) 또는 직접 준다. sort_nk_few_runs 는 base 에 없어 hooks 의 템플릿(unitseam_absent)이 -1 을 돌려 W* 는 base 에서 FAIL(신설 코드, 비교 없음).",
+ "origin": {
+  "pr": "CUBRID/cubrid#9209",
+  "jira": "CBRD-28866",
+  "finding": "리뷰 절차 3-1(c) 계약 suite — 결함 없음",
+  "date": "2026-12-17",
+  "verified": [
+   "head f013921e9 18/18 PASS, base 3e155bab9 6/18(W1-W9 함수 없음, R1·R2·R9 = PR 의 의도 변화: 같은 키 묶음 뒤에서 구간이 끊김), stub 호출 0",
+   "변이(head): m1 표본 자리 고정 → W9 FAIL, m2 바뀜 상한 >= → W7 FAIL, m3 같은 키 쌍을 건너뛰지 않음 → W5(내림차순 같은 키 묶음) FAIL, m4 오름차순 분기의 SORT_CHECK_DUPLICATE (start, stop) 복귀 → R3·R8 FAIL(SORT_DUP 에서 체인 유실)"
+  ]
+ },
+ "note": "sort_nk_run_sort () 의 호출 문맥(n >= SORT_NK_RADIX_MIN, true 면 ovc_tree = true·declined)과 sort_run_sort () 의 병합·sort_validate 는 이 suite 가 돌리지 않는다 — 정렬 전체는 SORT_PARAM·정규화 키 경로가 필요하다."
+}

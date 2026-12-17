@@ -1,0 +1,34 @@
+{
+ "name": "PR#9224 (CBRD-28902) 질의 sha1 — xcache_entry_print_query_sha1(해시 텍스트에서 마지막 변형 키를 뺀 텍스트의 SHA1, 키 뒤엔 따옴표 없는 share key 만 허용, 그 밖·NULL·꼬리 없음은 자기 sha1)·xcache_entry_is_of_query_sha1(strncmp 44)·xcache_remove_by_sha1(자기 sha1 로 찾은 항목의 질의 sha1 로 기준·모든 세대 변형을 지움, 못 찾으면 인자 그대로)",
+ "file": "src/query/xasl_cache.c",
+ "mode": "server",
+ "seams": [
+  "xcache_invalidate_entries"
+ ],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [
+  "src/base/sha1.c"
+ ],
+ "cflags": "-include /home/cubrid/dev/docs/dev4-review-workspace/unit/query/xasl_cache.query_sha1/iter_seam.h",
+ "requires": [
+  "xcache_entry_print_query_sha1"
+ ],
+ "watch": [
+  "src/query/bind_variant.h",
+  "src/query/xasl_cache.h",
+  "src/query/execute_statement.c",
+  "src/compat/db_vdb.c",
+  "src/thread/thread_lockfree_hash_map.hpp",
+  "src/base/sha1.c"
+ ],
+ "fakes": "xcache_invalidate_entries(seam): 받은 검사 함수를 가짜 맵의 모든 항목에 적용해 참인 항목을 '지울 것' 으로 기록하고 호출 수·검사 함수 주소·인자를 남긴다(실제는 같은 iterator 로 해시맵을 돌며 xcache_entry_mark_deleted·erase — 지우는 기계는 보지 않고 어떤 항목이 골라지나만 본다). 해시맵 iterator: lockfree_hashmap<xasl_id, xasl_cache_ent>::iterator 의 생성자·iterate·restart 를 명시적 특수화로 바꿔(iter_seam.h 를 cflags -include 로 TU 앞에 선언, 정의는 hooks.cpp) 케이스가 준 배열을 순서대로 돌고 끝에서 NULL(실제는 lock-free 해시 테이블, NULL 을 돌려줄 때 트랜잭션을 끝낸다). SHA1Compute 는 진짜(extra src/base/sha1.c, Q0 가 FIPS 180-1 'abc' 벡터로 고정). prm_Def 는 0(xasl_cache_logging 꺼짐). 항목은 calloc 한 XASL_CACHE_ENTRY 에 sql_info.sql_hash_text·xasl_id.sha1(= 텍스트의 SHA1, 클라이언트 SHA1Compute 와 같게, 일부 케이스는 임의 값)·list_ht_no=-1 만. 해시 텍스트 모양은 클라이언트가 만드는 그대로: 질의 alias_print + BIND_VARIANT_KEY_FORMAT(db_vdb.c db_bind_variant_key) + share key(execute_statement.c do_append_share_key: SHARE_KEY_HEAD + ' <view>:<pos>,...' + ']'), 순서는 do_prepare_select 의 append_bind_variant_key → append_share_key.",
+ "origin": {
+  "pr": 9224,
+  "jira": "CBRD-28902",
+  "finding": "(지적 없음) 계약 suite — 절차 3-1(c). [defect] Q-h·R-h 는 현재 동작 기록(따옴표가 든 뷰 이름의 share key 를 단 변형은 질의에 묶이지 않음)",
+  "comment": "",
+  "date": "2026-12-17"
+ },
+ "note": "head 9018b3576: 18/18 PASS(계약 16 + 현재 동작 [defect] 2), stub 호출 0. base 6c2db3e6a(직접 unitseam 실행 — unit_regress 는 requires 로 base 를 건너뜀): 2/18 PASS — Q*·I* 는 두 함수가 없어 absent(unitseam_absent 템플릿), R1~R4 는 base 의 자기-sha1 삭제(AS-IS: 그 항목만)라 FAIL, R5(없는 sha1·꺼진 캐시)와 R-h(따옴표 share key = 예전과 같은 자기 sha1 동작)는 PASS. 변이 3종 모두 감지: 첫 키를 씀(break) → Q-e FAIL; 따옴표 검사 삭제 → Q-d(d3·d4: 문자열이 ' [share' 를 품은 경우) FAIL + Q-h·R-h FAIL — 따옴표 검사가 h 의 원인이자 d3·d4 의 방어라 서버 쪽만으로는 둘을 같이 못 맞춘다; 찾은 질의 sha1 대신 인자를 넘김 → R1 FAIL. cflags 의 -include 경로는 절대경로다(/home 은 세 컨테이너 공유) — 워크스페이스를 옮기면 고친다. 단위로 못 보는 것: 실제 lock-free 해시맵의 동시 삽입·교체 중 찾기(주석의 '같은 sha1 은 같은 텍스트' 가정), mark_deleted·erase·list cache 정리(invalidate 가짜), 클라이언트가 실제로 만드는 alias_print(문자열 상수·식별자 출력 형태)와 따옴표 든 뷰 이름이 share group 으로 잡히는지(정적 읽기만)."
+}
