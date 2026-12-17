@@ -1,0 +1,25 @@
+{
+ "name": "PR#9189 (CBRD-28712) qo_null_eval () PT_DOT_ 갈래 -- NULL 패딩되는 대상 spec 의 열에서 출발한 경로식은 NULL(UNKNOWN). P1~P3 새 동작(base FAIL·head PASS), P4~P6 경계(끝 이름이 대상·다른 spec 의 머리·클래스 속성 머리 -- 둘 다 같음)",
+ "requires": [
+  "qo_null_eval"
+ ],
+ "file": "src/optimizer/rewriter/query_rewrite_term.c",
+ "mode": "cs",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [
+  "src/base/system_parameter.c"
+ ],
+ "fakes": "진짜: query_rewrite_term.c(TU), system_parameter.c(prm_get_bool_value). 가짜: cubregex::get_engine_name(null_eval suite 와 같음). 이음매 없음. 노드는 calloc 한 PT_NODE(파서 없음), 대상은 spec id 만(target.name NULL).",
+ "origin": {
+  "pr": 9189,
+  "jira": "CBRD-28712",
+  "finding": null,
+  "comment": null,
+  "date": "2026-12-17",
+  "reviewed_head": "ffec0511b",
+  "base": "e0cedd824",
+  "result": "2026-12-17: head ffec0511b 6/6 PASS, base e0cedd824 P1~P3 FAIL(7 == 4, ANY) · P4~P6 PASS -- 기대대로."
+ }
+}
