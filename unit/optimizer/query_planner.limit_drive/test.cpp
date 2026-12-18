@@ -19,7 +19,6 @@
 #include <cstdlib>
 
 bool unitseam_plan_drives_limit_only (QO_PLAN * plan);
-bool unitseam_scan_has_data_filter (QO_PLAN * plan);
 
 namespace
 {
@@ -123,28 +122,4 @@ TEST_CASE ("C5 [contract] a hash or merge join stops the walk", "[contract]")
   CHECK_FALSE (unitseam_plan_drives_limit_only (hash));
   CHECK_FALSE (unitseam_plan_drives_limit_only (s.join (QO_JOINMETHOD_IDX_JOIN, hash, s.scan (1.0))));
   CHECK_FALSE (unitseam_plan_drives_limit_only (s.join (QO_JOINMETHOD_MERGE_JOIN, drive, s.scan (1.0))));
-}
-
-TEST_CASE ("C6 [contract] only a sarged term of another class than totally-after-join is a heap filter", "[contract]")
-{
-  scene s (1, true);
-  s.env->terms[0].term_class = QO_TC_TOTALLY_AFTER_JOIN;
-  s.env->terms[1].term_class = QO_TC_SARG;
-  s.env->terms[2].term_class = QO_TC_OTHER;
-
-  QO_PLAN *none = s.scan (1.0);
-  CHECK_FALSE (unitseam_scan_has_data_filter (none));
-
-  QO_PLAN *inst = s.scan (1.0);
-  bitset_add (&inst->sarged_terms, 0);
-  CHECK_FALSE (unitseam_scan_has_data_filter (inst));
-
-  QO_PLAN *sarg = s.scan (1.0);
-  bitset_add (&sarg->sarged_terms, 0);
-  bitset_add (&sarg->sarged_terms, 1);
-  CHECK (unitseam_scan_has_data_filter (sarg));
-
-  QO_PLAN *other = s.scan (1.0);
-  bitset_add (&other->sarged_terms, 2);
-  CHECK (unitseam_scan_has_data_filter (other));
 }

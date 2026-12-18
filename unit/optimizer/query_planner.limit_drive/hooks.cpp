@@ -1,14 +1,8 @@
-/* appended to src/optimizer/query_planner.c (CS_MODE) for PR#9304 (CBRD-29096): reach the TU-static predicates that
- * keep a join's LIMIT-drive plan apart (qo_plan_drives_limit_only ()) and keep a scan with a heap filter whole
- * (qo_scan_has_data_filter ()). Both are new in the head. */
+/* appended to src/optimizer/query_planner.c (CS_MODE) for PR#9304 (CBRD-29096): reach the TU-static predicate that
+ * keeps a join's LIMIT-drive plan apart (qo_plan_drives_limit_only ()), new in the head. qo_scan_has_data_filter () of
+ * the first head 7d6e1081e left in 00417949b: a heap filter is priced by its selectivity. */
 bool
 unitseam_plan_drives_limit_only (QO_PLAN * plan)
 {
   return qo_plan_drives_limit_only (plan);
-}
-
-bool
-unitseam_scan_has_data_filter (QO_PLAN * plan)
-{
-  return qo_scan_has_data_filter (plan);
 }
