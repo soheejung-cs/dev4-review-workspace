@@ -1,0 +1,30 @@
+{
+ "name": "CBRD-29096 qo_plan_drives_limit_only () · qo_scan_has_data_filter () — 조인에서 LIMIT 에서 멈추는 바깥 인덱스 스캔(limit_scan_fraction < 1, 노드 2개 이상, can_apply_limit_card)을 품은 플랜만 따로 두는 판정(NL·IDX 조인은 outer 로 내려가고 해시·머지에서 멈춤), 힙 행에서 확인할 항(TOTALLY_AFTER_JOIN 아닌 sarged 항)이 남은 스캔은 할인하지 않는 판정. C1-C6 계약(할인 스캔·전액 스캔 경계, 단일 테이블은 아님, LIMIT 카드 불가면 아님, NL 사슬의 outer 만, 해시·머지에서 멈춤, inst_num 항만이면 필터 아님)",
+ "requires": [
+  "qo_plan_drives_limit_only",
+  "qo_scan_has_data_filter"
+ ],
+ "file": "src/optimizer/query_planner.c",
+ "mode": "cs",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [
+  "src/optimizer/query_bitset.c"
+ ],
+ "watch": [
+  "src/optimizer/query_graph.h",
+  "src/optimizer/query_planner.h"
+ ],
+ "fakes": "없음 — TU 의 두 판정과 query_bitset.c 실코드. 구조체는 calloc 뒤 판정이 읽는 필드만(플랜 plan_type·scan_method·info·limit_scan_fraction·sarged_terms, 조인 join_method·outer·inner, info env·planner, env Nnodes·terms[].term_class, planner can_apply_limit_card).",
+ "note": "2026-12-18 unitseam(.50): head 7d6e1081e [contract] 6/6 PASS, base ca98c9122 은 두 함수가 없어 적용 안 됨(compile-error).",
+ "origin": {
+  "jira": "CBRD-29096",
+  "head": "7d6e1081e",
+  "base": "ca98c9122e1ef2a3044d94eb1bd16d1c4b4f0176",
+  "finding": "리뷰 하네스 3-1(c) 계약 suite — 지적 없음",
+  "artifacts": "/home/cubrid/dev/utils/harness-out/9304/7d6e1081e/unit/limit_drive/",
+  "date": "2026-12-18",
+  "pr": 9304
+ }
+}
