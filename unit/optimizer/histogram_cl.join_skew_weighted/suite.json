@@ -1,0 +1,23 @@
+{
+ "name": "CBRD-29029 histogram_cl.cpp -- histogram_get_join_selectivity_weighted divides the non-MCV part by HistogramReader::nonmcv_effective_distinct_for_join () = R^2 * ratio / sum rows^2/ndv (uniform buckets: the uniform count); histogram_get_join_selectivity keeps the count of values",
+ "requires": [
+  "histogram_get_join_selectivity"
+ ],
+ "file": "src/optimizer/histogram/histogram_cl.cpp",
+ "mode": "cs",
+ "seams": [
+  "histogram_init_reader_from_lhs"
+ ],
+ "test": "test.cpp",
+ "watch": [
+  "src/optimizer/histogram/histogram_cl.hpp",
+  "src/optimizer/histogram/histogram_reader.hpp",
+  "src/optimizer/histogram/histogram_reader.cpp"
+ ],
+ "fakes": "histogram_cl.join_ndv_raw 와 같은 이음매·blob 작성기·노드(복사). head 전용 리더 메서드는 SFINAE, histogram_get_join_selectivity_weighted 는 weak 선언으로 base 에서 NULL.",
+ "origin": {
+  "jira": "CBRD-29029",
+  "finding": "harness-implement S4 단위 계약",
+  "date": "2026-12-17"
+ }
+}
