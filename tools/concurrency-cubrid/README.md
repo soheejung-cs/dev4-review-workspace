@@ -20,6 +20,7 @@ PI_ACTIONS=error,check bash run.sh parallel 600  # 행동 고르기(기본 error
 python3 tsan_summary.py <디렉터리>              # TSan 보고서를 두 접근의 프레임으로 묶어 센다
 ```
 - **TSan**: `goto <rev> tsan`(debug + `-fsanitize=thread`, 엔진만 계측, 설치본 `~/tsan/`)으로 전환한 뒤 같은 명령 — `run.sh` 가 실행마다 `$CONC_OUT/tsan/<도구>-<시각>/tsan.<pid>` 로 보고를 받고(`TSAN_OPTIONS`) 끝에 묶은 요약을 로그에 붙인다.
+- **ASan·UBSan**: `goto <rev> asan`(debug + `-fsanitize=address,undefined`, 엔진만 계측, 설치본 `~/asan/`, conf 에 `use_system_malloc=yes`)으로 전환한 뒤 같은 명령 — 보고는 `$CONC_OUT/asan/<도구>-<시각>/{asan,ubsan}.<pid>`, 묶음은 `asan_summary.py`(보고 종류와 할당 래퍼를 뺀 첫 엔진 프레임). 누수 검사는 끈다.
 - 대상은 **활성 설치본**(`~/CUBRID`) — 다른 빌드는 `goto` 로 바꾼 뒤. 자바는 `~/tools/jdk-21`(단일 파일 실행, 시스템 java 8 로는 안 된다), JDBC 는 설치본의 `jdbc/cubrid_jdbc.jar`, 브로커는 `BROKER1`(33000) — 꺼져 있었으면 끝나고 다시 끈다.
 - 결과: `$CONC_OUT`(기본 `~/dev/scratch/concurrency-cubrid`)의 `<도구>-<시각>.log`, 한 회 한 줄 `summary.txt`.
 - **CTP·shell TC·goto 빌드·벤치·Jepsen 과 함께 돌리지 않는다**(서버를 내리고 cub_master·브로커를 같이 쓴다 — H-05). 두 도구끼리도 차례로(끝에 브로커를 끈다).

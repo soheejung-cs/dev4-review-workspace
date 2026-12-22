@@ -24,11 +24,20 @@ esac
 mkdir -p "$CONC_OUT"
 log=$CONC_OUT/$tool-$(date +%Y%m%d-%H%M%S).log
 # a ThreadSanitizer install (goto <rev> tsan): the processes this run starts report into their own directory
-tsan_dir=""
+# an AddressSanitizer install (goto <rev> asan) likewise; libasan and libubsan write separate files
+tsan_dir=""; asan_dir=""
 case "$(readlink -f "$CUBRID")" in
     */tsan/*) tsan_dir=$CONC_OUT/tsan/$(basename "$log" .log); mkdir -p "$tsan_dir"
               export TSAN_OPTIONS="log_path=$tsan_dir/tsan history_size=4 second_deadlock_stack=1" ;;
+    */asan/*) asan_dir=$CONC_OUT/asan/$(basename "$log" .log); mkdir -p "$asan_dir"
+              export ASAN_OPTIONS="log_path=$asan_dir/asan:halt_on_error=0:detect_leaks=0:detect_stack_use_after_return=0:handle_segv=0:handle_sigbus=0:handle_sigfpe=0:handle_abort=0:disable_coredump=0"
+              # both variables name the same log_path (UBSan's parse resets ASan's); gcc 8's libubsan ignores it and
+              # takes UBSAN_LOG_PATH, read by an object that goto links into the executables
+              export UBSAN_OPTIONS="log_path=$asan_dir/asan:print_stacktrace=1:halt_on_error=0"
+              export UBSAN_LOG_PATH="$asan_dir/ubsan" ;;
 esac
+# a broker started before this run has CASes without the report path: restart it under this environment
+[ -n "$tsan_dir$asan_dir" ] && cubrid broker stop > /dev/null 2>&1
 broker_was_up=$(cubrid broker status 2>&1 | grep -q "is not running" && echo no || echo yes)
 cores0=$(bash "$here/db.sh" cores)
 pid0=$(bash "$here/db.sh" up "$db") || exit 2
@@ -63,6 +72,10 @@ if [ "$tool" = hermitage ]; then bash "$here/db.sh" down "$db"; else bash "$here
 if [ -n "$tsan_dir" ]; then
     python3 "$here/tsan_summary.py" "$tsan_dir" --md "$tsan_dir/summary.md" >> "$log" 2>&1
     srv="$srv, tsan: $(sed -n 's/^\([0-9]* reports in [0-9]* files, [0-9]* places\).*/\1/p' "$log" | tail -1) ($tsan_dir)"
+fi
+if [ -n "$asan_dir" ]; then
+    python3 "$here/asan_summary.py" "$asan_dir" --md "$asan_dir/summary.md" >> "$log" 2>&1
+    srv="$srv, asan: $(sed -n 's/^\([0-9]* reports in [0-9]* files, [0-9]* places\).*/\1/p' "$log" | tail -1) ($asan_dir)"
 fi
 echo "$(date '+%F %T') $tool $* | rc=$rc | $srv | $last | $log" | tee -a "$CONC_OUT/summary.txt"
 [ "$rc" = 0 ] && [ "$pid0" = "$pid1" ] && [ "$cores1" = "$cores0" ]
