@@ -7,19 +7,22 @@
 |---|---|---|---|
 | `Hermitage.java` | 격리 이상 14꼴(Adya G0·G1a·G1b·G1c·OTV·PMP·PMP-write·P4·G-single·G-single-write·G2-item·G2 + 유일 키 경쟁 2) × RC·RR·SER × 접근 경로 3(기본 키·힙 강제·보조 인덱스 강제) | 각 꼴의 판정 함수가 이상/막음을 내고 매뉴얼 기대(`en/sql/transaction.rst`)와 대조 | 약 75초 |
 | `ParallelInject.java` | 병렬 워커 안의 오류·취소가 메인 스레드로 옮겨지는 길(CBRD-28412 꼴) — 롤백만 하는 동시 쓰기 아래서 | 오류: 병렬 연산자를 끈 판(힌트 `NO_PARALLEL_SCAN NO_PARALLEL_HASH_JOIN NO_PARALLEL_SUBQUERY`)과 같은 오류 코드 / 취소: 같은 연결의 다음 질의가 기준 답 / 확인: 병렬 답 = 기준 답 | 적재 수 분 + 지정한 초 |
+| `MixedLoad.java` | 커밋하는 이체·큰 행 갱신·삭제, 다른 표의 DDL(온라인 인덱스 포함), 통계 갱신, 접속 열고 닫기, 취소가 함께 도는 동안의 서버 — 계측 빌드·장시간용 | 이체 합이 늘 같다(힙·병렬·인덱스·조인), 힙과 인덱스의 행 수가 같다, 예상 밖 오류 코드·끊김·멈춤 0, 끝난 뒤 `checkdb -S` | 적재 + 지정한 초 |
 
-둘 다 `run.sh` 가 서버 pid(재기동)와 코어 디렉터리(`/data/core`, 서버를 `ulimit -c unlimited` 로 띄운다)를 앞뒤로 본다. debug 설치본이면 assert 도 판정 수단이다.
+모두 `run.sh` 가 서버 pid(재기동)와 코어 디렉터리(`/data/core`, 서버를 `ulimit -c unlimited` 로 띄운다)를 앞뒤로 본다. debug 설치본이면 assert 도 판정 수단이다.
 
 ## 실행
 ```bash
 cd ~/dev/docs/dev4-review-workspace/tools/concurrency-cubrid
 bash run.sh hermitage [시나리오 이름 앞부분]     # DB conchm 을 만들고 끝나면 지운다
 bash run.sh parallel <초> [클라이언트 수=12]     # DB concpx(pt 60만·pu 30만 행)는 남겨 다음 실행이 다시 적재하지 않는다
+bash run.sh mixed <초> [규모=1]                  # DB conmix 를 만들고, checkdb 뒤 지운다(ML_ROWS 로 행 수)
 bash db.sh down concpx                           # 다 쓰면 지운다
 PI_ACTIONS=error,check bash run.sh parallel 600  # 행동 고르기(기본 error,cancel,timeout,check) — 아는 결함의 길을 비켜 갈 때
 python3 tsan_summary.py <디렉터리>              # TSan 보고서를 두 접근의 프레임으로 묶어 센다
 ```
 - **TSan**: `goto <rev> tsan`(debug + `-fsanitize=thread`, 엔진만 계측, 설치본 `~/tsan/`)으로 전환한 뒤 같은 명령 — `run.sh` 가 실행마다 `$CONC_OUT/tsan/<도구>-<시각>/tsan.<pid>` 로 보고를 받고(`TSAN_OPTIONS`) 끝에 묶은 요약을 로그에 붙인다.
+- **ASan·UBSan**: `goto <rev> asan`(debug + `-fsanitize=address,undefined`, 엔진만 계측, 설치본 `~/asan/`, conf 에 `use_system_malloc=yes`)으로 전환한 뒤 같은 명령 — 보고는 `$CONC_OUT/asan/<도구>-<시각>/{asan,ubsan}.<pid>`, 묶음은 `asan_summary.py`(보고 종류와 할당 래퍼를 뺀 첫 엔진 프레임). 누수 검사는 끈다.
 - 대상은 **활성 설치본**(`~/CUBRID`) — 다른 빌드는 `goto` 로 바꾼 뒤. 자바는 `~/tools/jdk-21`(단일 파일 실행, 시스템 java 8 로는 안 된다), JDBC 는 설치본의 `jdbc/cubrid_jdbc.jar`, 브로커는 `BROKER1`(33000) — 꺼져 있었으면 끝나고 다시 끈다.
 - 결과: `$CONC_OUT`(기본 `~/dev/scratch/concurrency-cubrid`)의 `<도구>-<시각>.log`, 한 회 한 줄 `summary.txt`.
 - **CTP·shell TC·goto 빌드·벤치·Jepsen 과 함께 돌리지 않는다**(서버를 내리고 cub_master·브로커를 같이 쓴다 — H-05). 두 도구끼리도 차례로(끝에 브로커를 끈다).
