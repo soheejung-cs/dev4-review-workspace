@@ -54,7 +54,7 @@
 
 /* hooks.cpp (end of log_tran_table.c) */
 extern void unitseam_session_sleeper_mapfunc (THREAD_ENTRY & thread_ref, THREAD_ENTRY * caller_thread,
-    SESSION_ID session_id);
+    SESSION_ID session_id, int client_id);
 
 namespace
 {
@@ -69,6 +69,7 @@ namespace
   {
     std::vector<wake_call> wakes;
     std::vector<SESSION_ID> sleeper_sids;	/* sessions given to logtb_interrupt_session_sleepers () */
+    std::vector<int> sleeper_clients;	/* the client ids given with them (PR#9416) */
     cubthread::entry *current = NULL;	/* the entry is_on_current_thread () is true for */
     cubthread::entry *found = NULL;	/* what logtb_find_thread_by_tran_index_except_me () returns */
     std::function<void ()> on_find;	/* runs once inside the find, before it returns */
@@ -152,7 +153,7 @@ namespace
   void
   map (cubthread::entry & thread_ref, SESSION_ID sid)
   {
-    unitseam_session_sleeper_mapfunc (thread_ref, &T (), sid);
+    unitseam_session_sleeper_mapfunc (thread_ref, &T (), sid, TD (X).client_id);
   }
 
   bool
@@ -221,6 +222,17 @@ logtb_interrupt_session_sleepers (THREAD_ENTRY * caller_thread, SESSION_ID sessi
   W.sleeper_sids.push_back (session_id);
 }
 
+/* PR#9416 (CBRD-29240): with the client_id of the interrupted transaction */
+void
+logtb_interrupt_session_sleepers (THREAD_ENTRY * caller_thread, SESSION_ID session_id, int client_id)
+{
+  logtb_interrupt_session_sleepers (caller_thread, session_id);
+  if (session_id != DB_EMPTY_SESSION)
+    {
+      W.sleeper_clients.push_back (client_id);
+    }
+}
+
 void
 er_set (int severity, const char *file_name, const int line_no, int err_id, int num_args, ...)
 {
@@ -268,7 +280,7 @@ TEST_CASE ("M3 a worker without a connection is left alone", "[contract]")
 TEST_CASE ("M4 the caller itself is skipped", "[contract]")
 {
   reset ();
-  unitseam_session_sleeper_mapfunc (WK (), &WK (), S1);
+  unitseam_session_sleeper_mapfunc (WK (), &WK (), S1, TD (X).client_id);
   CHECK (W.wakes.empty ());
   CHECK (TD (X).interrupt == (int) false);
 }
@@ -431,4 +443,39 @@ TEST_CASE ("B6 (residual) the worker moved on to another session's request befor
   W.on_find = worker_takes_request_of_s3;
   logtb_set_tran_index_interrupt (&T (), X, true);
   CHECK (W.sleeper_sids == std::vector<SESSION_ID> { S3 });
+}
+
+/* ================================================================= PR#9416 (CBRD-29240): transactions of the client only */
+
+TEST_CASE ("C1 (PR#9416 TO-BE) a parallel worker that takes a job of another session after its conn_entry was read: that"
+	   " session's transaction is not interrupted", "[contract]")
+{
+  reset ();
+  W.on_current = [] { worker_takes_request_of_s3 (); };	/* runs after the mapfunc read conn_entry */
+  map (WK (), S1);
+  CHECK (TD (X3).interrupt == (int) false);
+  CHECK (log_Gl.trantable.num_interrupts == 0);
+}
+
+TEST_CASE ("C2 a worker of the session with another transaction of the same client: it is"
+	   " interrupted", "[contract]")
+{
+  reset ();
+  TD (X3).client_id = TD (X).client_id;
+  WK ().tran_index = X3;
+  map (WK (), S1);
+  CHECK (TD (X3).interrupt == (int) true);
+  CHECK (woke_only (&WK ()));
+}
+
+TEST_CASE ("C3 (PR#9416 TO-BE) the woken worker ends the transaction and its descriptor goes to another client: the client"
+	   " id read before the wake goes to the mapper", "[contract]")
+{
+  reset ();
+  W.on_wake = [] { TD (X).client_id = 3; };
+  logtb_set_tran_index_interrupt (&T (), X, true);
+  REQUIRE (W.sleeper_sids.size () == 1);
+  CHECK (W.sleeper_sids[0] == S1);
+  REQUIRE (W.sleeper_clients.size () == 1);
+  CHECK (W.sleeper_clients[0] == 1);
 }
