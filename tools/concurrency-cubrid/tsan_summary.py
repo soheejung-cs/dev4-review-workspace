@@ -85,9 +85,9 @@ def main():
     if a.md:
         with open(a.md, 'w') as out:
             out.write('| 횟수 | 종류 | 접근 1 | 접근 2 | 프로세스 |\n|---|---|---|---|---|\n')
-            for (kind, first, second), g in ranked[:a.top]:
+            for (kind, first, second), g in ranked:   # the file keeps every place (2026-12-22: the top 40 hid lock-order reports)
                 out.write('| %d | %s | `%s` | `%s` | %d |\n' % (g['n'], kind, first, second, len(g['procs'])))
-            for (kind, first, second), g in ranked[:a.top]:
+            for (kind, first, second), g in ranked:   # the file keeps every place (2026-12-22: the top 40 hid lock-order reports)
                 out.write('\n### %s — %s\n```\n%s\n```\n' % (kind, first, g['rep'][:4000]))
     return 0
 
