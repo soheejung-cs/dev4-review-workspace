@@ -13,13 +13,12 @@
  *               digits than the column, 10^38 and 2^127 - 1 -- over column scales 0, 2, 4, eighteen column values
  *               and the six operators the compiled leaf takes (expr_compile.c: R_EQ .. R_GE): the rows the leaf
  *               keeps are the rows the comparison keeps
- *   [defect]    E-01: a constant whose coefficient is in [2^127, 2^128) -- 39 digits, which numeric_agg_expr_from_dbv ()
- *               takes (the word domain is uint128) and expr_numeric_cmp_const_ok () admits (any NUMERIC) -- is
- *               converted to a signed __int128 that wraps negative (expr_batch.c:3787), so "c < 2E38" keeps no row
- *               (PASS = the defect is there)
+ *   [contract]  the constants past that -- 39 and 40 digits (a quotient, a product with one), and scales the 38 digits of
+ *               the column do not reach -- are taken too, with the same rows.  Before CBRD-29195 a coefficient from
+ *               2^128 and such a scale were refused, and a refused constant sends every chunk to the row path
  *
- * Faked: expr_numeric_cmp_const_ok () (expr_compile.c:4351) -- defined below as that function reads: SHORT, INTEGER
- * and NUMERIC true, BIGINT inside (-10^15, 10^15), anything else false.  Nothing else on these paths.
+ * Faked: expr_numeric_cmp_const_ok () (expr_compile.c) -- defined below as that function reads: SHORT, INTEGER, BIGINT
+ * and NUMERIC true, anything else false.  Nothing else on these paths.
  */
 #include "catch.hpp"
 
@@ -36,7 +35,7 @@ extern int unitseam_eb_num_leaf (const __int128 * col_vals, const unsigned char 
 				 const DB_VALUE * k, int rel_op, int *kept, int *n_kept, int *k_all, int *k_op,
 				 __int128 * kn);
 
-/* expr_compile.c:4351 as it reads at 2381ce437 */
+/* expr_numeric_cmp_const_ok () of expr_compile.c as it reads since CBRD-29195: any value of an integer type or a NUMERIC */
 bool
 expr_numeric_cmp_const_ok (const DB_VALUE * k)
 {
@@ -44,10 +43,9 @@ expr_numeric_cmp_const_ok (const DB_VALUE * k)
     {
     case DB_TYPE_SHORT:
     case DB_TYPE_INTEGER:
+    case DB_TYPE_BIGINT:
     case DB_TYPE_NUMERIC:
       return true;
-    case DB_TYPE_BIGINT:
-      return db_get_bigint (k) < 1000000000000000LL && db_get_bigint (k) > -1000000000000000LL;
     default:
       return false;
     }
@@ -124,7 +122,10 @@ static const __int128 E37 = E15 * E15 * (__int128) 10000000LL;
 static std::vector<__int128>
 column_values ()
 {
-  return { -E37, -(E15 - 1), -2345, -235, -234, -1, 0, 1, 5, 7, 234, 235, 2345, 2399, 2400, 2401, E15 - 1, E37 };
+  const __int128 e38m1 = E37 * 10 - 1;	/* the largest coefficient a column holds */
+
+  return { -e38m1, -4 * E37, -E37, -(E15 - 1), -2345, -235, -234, -1, 0, 1, 5, 7, 234, 235, 2345, 2399, 2400, 2401,
+    E15 - 1, E37 / 10, E37, 4 * E37 - 1, 4 * E37, e38m1 };
 }
 
 /* the rows the leaf keeps vs the rows the comparison keeps; returns the number of rows that differ (-1: the leaf
@@ -206,47 +207,71 @@ TEST_CASE ("contract: a NUMERIC leaf keeps what the comparison keeps for a const
   CHECK (checked >= 300);
 }
 
-TEST_CASE ("E-01 defect: a 39-digit constant at or past 2^127 wraps negative and the leaf answers the opposite",
-	   "[defect]")
+/* no constant is refused: a refused one sends every chunk of the scan to the row path (CBRD-29195) */
+static void
+check_all_taken (const std::vector < std::string > &ks, const std::vector < int > &scales, int *checked)
 {
-  /* 2E38, -2E38, 2^128 - 1 and a 39-digit fraction: numeric_agg_expr_from_dbv () takes each (words[0] == 0) */
-  const char *ks[] = {
-    "200000000000000000000000000000000000000", "-200000000000000000000000000000000000000",
-    "340282366920938463463374607431768211455", "0.200000000000000000000000000000000000001",
-    "170141183460469231731687303715884105728"
-  };
   int ops[] = { T_R_EQ, T_R_NE, T_R_LT, T_R_LE, T_R_GT, T_R_GE };
-  int total = 0, lt_all_dropped = 0;
-  std::string first;
 
-  for (const char *k : ks)
+  for (const std::string & k : ks)
     {
-      for (int op : ops)
+      for (int s : scales)
 	{
-	  std::string f;
-	  int d = mismatches (k, 2, op, &f);
-
-	  REQUIRE (d >= 0);	/* taken, not declined: the leaf runs */
-	  if (d > 0 && first.empty ())
+	  for (int op : ops)
 	    {
-	      first = f;
+	      std::string first;
+	      int d = mismatches (k.c_str (), s, op, &first);
+
+	      INFO ("constant " << k << ", column scale " << s << ", operator " << op << ": " << first);
+	      CHECK (d == 0);
+	      (*checked)++;
 	    }
-	  total += d;
 	}
     }
-  /* "c < 2E38" over a NUMERIC column: the row path keeps every row, the leaf none */
-  {
-    std::vector<__int128> col = column_values ();
-    int kept[256], n_kept = -1, k_all = 0, k_op = 0;
-    __int128 kn = 0;
-    DB_VALUE k;
+}
 
-    make_num ("200000000000000000000000000000000000000", &k);
-    REQUIRE (unitseam_eb_num_leaf (col.data (), NULL, (int) col.size (), 2, &k, T_R_LT, kept, &n_kept, &k_all, &k_op,
-				   &kn) == NO_ERROR);
-    lt_all_dropped = (n_kept == 0);
-  }
-  INFO ("first difference: " << first << "; rows that differ in all: " << total);
-  CHECK (total > 0);
-  CHECK (lt_all_dropped == 1);
+static std::vector < std::string >
+with_negatives (std::vector < std::string > ks)
+{
+  size_t n = ks.size ();
+
+  for (size_t i = 0; i < n; i++)
+    {
+      ks.push_back ("-" + ks[i]);
+    }
+  return ks;
+}
+
+TEST_CASE ("contract: a constant from 2^127 to 40 digits is taken and keeps what the comparison keeps", "[contract]")
+{
+  int checked = 0;
+  /* coefficients around 2^127, 2^128 and 10^40, the point after 0, 1, 2, ... digits; values next to a column value */
+  check_all_taken (with_negatives ({
+    "170141183460469231731687303715884105728", "200000000000000000000000000000000000000",
+    "340282366920938463463374607431768211455", "340282366920938463463374607431768211456",
+    "3402823669209384634633746074317682114560", "9999999999999999999999999999999999999999",
+    "999999999999999999999999999999999999999.9", "99999999999999999999999999999999999999.99",
+    "40000000000000000000000000000000000000.00", "40000000000000000000000000000000000000.01",
+    "9999999999999999999999999999999999999.999", "1000000000000000000000000000000000000.001",
+    "0.200000000000000000000000000000000000001", "0.3333333333333333333333333333333333333333",
+    "0.05000000000000000000000000000000000000001", "2.340000000000000000000000000000000000000",
+    "2.340000000000000000000000000000000000001", "2.339999999999999999999999999999999999999",
+    "23.99999999999999999999999999999999999999", "24.00000000000000000000000000000000000000",
+    "9.999999999999999999999999999999999999999", "50.00000000000000000000000000000000000001"
+  }), { 0, 1, 2, 3, 4, 10, 37, 38 }, &checked);
+  CHECK (checked == 44 * 8 * 6);
+}
+
+TEST_CASE ("contract: a constant whose scale is far from the column's is taken and keeps what the comparison keeps",
+	   "[contract]")
+{
+  int checked = 0;
+  const std::string digits40 = "3333333333333333333333333333333333333333";
+
+  check_all_taken (with_negatives ({
+    "0." + std::string (3, '0') + digits40, "0." + std::string (20, '0') + digits40,
+    "0." + std::string (60, '0') + digits40, "0." + std::string (60, '0') + "1",
+    "1" + std::string (39, '0'), "1" + std::string (45, '0'), "3" + std::string (100, '0')
+  }), { 0, 2, 38 }, &checked);
+  CHECK (checked == 14 * 3 * 6);
 }
