@@ -1,0 +1,23 @@
+{
+ "name": "CBRD-29029 histogram_cl.cpp -- histogram_get_join_selectivity_aligned: the non-MCV rows of an equijoin from the buckets of the two sides laid over each other, never below the uniform estimate",
+ "requires": [
+  "histogram_get_join_selectivity_aligned"
+ ],
+ "file": "src/optimizer/histogram/histogram_cl.cpp",
+ "mode": "cs",
+ "seams": [
+  "histogram_init_reader_from_lhs"
+ ],
+ "test": "test.cpp",
+ "watch": [
+  "src/optimizer/histogram/histogram_cl.hpp",
+  "src/optimizer/histogram/histogram_reader.hpp",
+  "src/optimizer/histogram/histogram_reader.cpp"
+ ],
+ "fakes": "histogram_cl.join_ndv_raw 와 같은 이음매·blob 작성기·노드(복사). 히스토그램은 실제 값 목록에서 만든다.",
+ "origin": {
+  "jira": "CBRD-29029",
+  "finding": "PR#9374 HyunukLee 리뷰 — 한쪽만 치우친 조인의 과대 추정",
+  "date": "2026-12-24"
+ }
+}
