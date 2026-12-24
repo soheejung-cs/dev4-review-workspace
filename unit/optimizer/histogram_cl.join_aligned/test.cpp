@@ -318,7 +318,7 @@ TEST_CASE ("A5 a side that has only the heavy values", "[contract]")
 TEST_CASE ("A6 the same rows for every value: the uniform estimate", "[contract]")
 {
   est e = run (every (1, 6), every (1, 6));
-  CHECK (e.aligned == Approx (e.uniform).epsilon (0.005));
+  CHECK (e.aligned == e.uniform);	/* not a digit different: plans and answers stay */
   CHECK (e.aligned == Approx (e.real).epsilon (0.005));
 }
 TEST_CASE ("A7 no common range: the uniform estimate stands", "[contract]")
