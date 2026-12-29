@@ -1,0 +1,28 @@
+{
+ "name": "CBRD-28783 / PR#9082 sampled prefix distinct estimate from the prefix transitions of adjacent key pairs: btree_get_stats_midxkey pairs within a sampled leaf only, btree_get_stats_leaf_boundary_pair pairs the last key with the next leaf's first non-fence record (and gives up on no next leaf / same leaf / not MIDXKEY / nothing paired), btree_get_stats_transition_estimate = 1 + (keys - 1) * t / p",
+ "file": "src/storage/btree.c",
+ "mode": "server",
+ "seams": [
+  "btree_read_record",
+  "btree_find_AR_sampling_leaf"
+ ],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "watch": [
+  "src/storage/btree_load.h",
+  "src/storage/statistics.h",
+  "src/object/object_primitive.h"
+ ],
+ "fakes": "spage_get_record / btree_node_number_of_keys over fake leaves (records carry the FENCE flag at OR_OID_SLOTID; the real btree_leaf_is_flaged reads it). btree_read_record (seam): MIDXKEY over three INTEGER elements. pr_midxkey_get_element_nocopy: element by index. tp_value_compare: NULL < any, ints by value. pr_clone_value / pr_clear_value: shallow.",
+ "origin": {
+  "pr": 9082,
+  "jira": "CBRD-28783",
+  "finding": "contract suite (harness-review 3-8)",
+  "comment": null,
+  "date": "2026-12-11"
+ },
+ "requires": [
+  "btree_get_stats_leaf_boundary_pair",
+  "btree_get_stats_transition_estimate"
+ ]
+}

@@ -35,6 +35,14 @@
 #include <cstdlib>
 #include <cstring>
 
+/* PR#8688 (CBRD-26787): parser_free_parser () frees the parser's DEFAULT tree registry (pt_cdt_registry_free (),
+ * parser_support.c, not linked here); the fixture registers no DEFAULT tree, so the real function frees nothing. */
+void
+pt_cdt_registry_free (PARSER_CONTEXT * parser)
+{
+  (void) parser;
+}
+
 /* ---------------------------------------------------------------- fakes */
 
 /* csql_grammar.y:464-466 -- the grammar's globals; parse_tree_cl.c:494-498 reads them with C linkage */

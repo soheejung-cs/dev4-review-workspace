@@ -1,0 +1,19 @@
+{
+ "name": "PR#9330 (CBRD-28848) work_memory.c — grant/release 짝과 정책 전환: C1 AUTO 두 grant 합 <= target·release 뒤 카운터 0, C2 AUTO 에서 잡고 MANUAL 에서 놓아도 카운터 0(counted_in_auto), D1 MANUAL 에서 잡은 영역이 AUTO 전환 뒤 예산에 안 보여 합이 target 을 넘음(PASS = 결함 있음), D2 target 소진 뒤에도 acquire 마다 floor_bytes 를 줘 합이 target 을 넘음(CAS 루프 주석과 반대, PASS = 결함 있음)",
+ "file": "src/base/work_memory.c",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [],
+ "requires": [
+  "workmem_area_acquire",
+  "counted_in_auto",
+  "g_wm_grant"
+ ],
+ "watch": [
+  "src/base/work_memory.h",
+  "src/base/runtime_memory.h"
+ ],
+ "note": "runtime_memory.c 의 네 함수(rtmem_is_under_pressure·rtmem_get_untunable_bytes·rtmem_account_ref·rtmem_account_unref)는 test.cpp 에 가짜로 둔다(untunable 0, 압박 없음). head a18bd6f5d 실측 2026-12-21: C1·C2·D1·D2 PASS. base 16d60f75e 에는 work_memory.c 가 없다."
+}

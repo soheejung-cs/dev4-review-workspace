@@ -1,0 +1,24 @@
+{
+ "name": "PR#9330 (CBRD-28848) work_memory.c — backed_by_heap 영역이 rtmem untunable 밖(malloc) 바이트를 보고할 때: C1 바이트가 untunable 에 있으면 다음 acquire 가 target 의 나머지(10 MiB)를 받는다, D1 바이트가 malloc(해시 GROUP BY 슬랩)이면 그만큼 다른 메모리에서 빠져 다음 acquire 가 40 MiB 를 받고 합계가 target 100 MiB 를 130 MiB 로 넘는다, C2 같은 바이트를 backed_by_heap=false 로 보고하면 10 MiB",
+ "file": "src/base/work_memory.c",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [],
+ "requires": [
+  "workmem_area_acquire",
+  "workmem_area_set_used",
+  "heap_backed_used_bytes"
+ ],
+ "watch": [
+  "src/base/work_memory.h",
+  "src/base/runtime_memory.h",
+  "src/query/query_executor.c",
+  "src/query/query_aggregate.cpp",
+  "src/heaplayers/customheaps.cpp"
+ ],
+ "fakes": "runtime_memory.c 의 rtmem_get_untunable_bytes 는 테스트가 정한 값, rtmem_account_tunable_delta 는 fake_tunable 에 더한다, 압박·중단 없음, 계정 함수는 빈 몸",
+ "origin": "PR#9330 하네스 리뷰 D1 그룹 — 해시 GROUP BY 작업 영역의 backed_by_heap 계상(findings.D1.json D1-01)",
+ "note": "head a18bd6f5d 실측 2026-12-21: C1·D1·C2 PASS. base 16d60f75e 에는 work_memory.c 가 없다. 슬랩이 malloc 이라는 사실은 정적(customheaps.cpp:44 LockedHeap<…ZoneHeap<MallocHeap,0>>)."
+}

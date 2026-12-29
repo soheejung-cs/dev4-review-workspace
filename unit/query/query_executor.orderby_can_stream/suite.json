@@ -1,0 +1,13 @@
+{
+ "name": "stream or list -- qexec_orderby_can_stream () keeps the sorted list file when the parent's scan of it could be parallel, sized from the block's list_id",
+ "file": "src/query/query_executor.c",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "watch": ["src/query/parallel/px_scan/px_scan.cpp", "src/query/parallel/px_parallel.cpp"],
+ "fakes": "scan_list_may_open_parallel () (px_scan.cpp) records the page count and answers as compute_parallel_degree () past its threshold check with a parent hint of 4: parallel from 32 pages (stand-in threshold) on, never below. THREAD_ENTRY zeroed (not a px worker). XASL calloc'd; list_id tuple_cnt/page_cnt as given.",
+ "note": "Review of PR#9211 at 647c8893a, finding G2-F1: on the push path (qexec_orderby_push_open ()) list_id stays empty, so the parent-parallel exclusion is decided on 0 pages.",
+ "origin": {"pr": 9211, "jira": "CBRD-28697", "finding": "G2-F1", "reviewed_head": "647c8893a", "date": "2026-12-17"},
+ "requires": ["qexec_orderby_can_stream"]
+}

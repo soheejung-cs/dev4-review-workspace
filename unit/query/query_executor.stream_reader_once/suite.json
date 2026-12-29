@@ -1,0 +1,13 @@
+{
+ "name": "stream reader -- qexec_spec_reads_list_once () lets a parent take its ordered derived table as the sort gives it only when it reads the result once from the first row; qexec_scan_blocks_rewind_root () finds a later scan with more than one scan block, which rewinds the main scan",
+ "file": "src/query/query_executor.c",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "watch": ["src/query/xasl.h", "src/query/scan_manager.c"],
+ "fakes": "No fake: the two functions only read the XASL. Nodes calloc'd as regu_alloc + regu_init leave them (parallelism -1, px_executor NULL, sub_xasl_id NULL); the parent is a BUILDLIST (or BUILDVALUE) with one TARGET_LIST spec over the subquery, which heads its aptr_list; class specs are calloc'd TARGET_CLASS with pruning_type as given.",
+ "note": "Contract suite of the review of PR#9211 at 647c8893a (no defect found). The recursive-CTE and rewinding-join cases pin the fixes of b6ff99fb0 for the two regressions reviewers found at f99a8c0af.",
+ "origin": {"pr": 9211, "jira": "CBRD-28697", "finding": "review contract suite (no defect)", "reviewed_head": "647c8893a", "date": "2026-12-17"},
+ "requires": ["qexec_spec_reads_list_once", "qexec_scan_blocks_rewind_root"]
+}

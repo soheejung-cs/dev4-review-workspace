@@ -24,7 +24,9 @@ MAX_TOTAL_LINES = 4000
 
 def sh(*a, timeout=120):
     try:
-        p = subprocess.run(list(a), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout)
+        # errors='replace': TC 파일에 EUC-KR 같은 비 UTF-8 바이트가 있으면 디코딩이 러너를 죽인다(PR#8688, 2026-12-17)
+        p = subprocess.run(list(a), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                           errors='replace', timeout=timeout)
         return p.returncode, p.stdout
     except subprocess.TimeoutExpired:
         return 124, ''

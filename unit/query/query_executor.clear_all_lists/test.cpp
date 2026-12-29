@@ -59,6 +59,17 @@ xcache_uses_clones (void)
   return false;
 }
 
+/* PR#9211 (CBRD-28697) has qexec_clear_xasl_head () free the ORDER BY stream of the block first; the fixture's blocks
+ * have none (orderby_stream NULL), so the real function returns at once.  Declared by its struct tag so that the
+ * suite also compiles where list_file.h has no stream (base before #9211). */
+struct qfile_sort_stream;
+void
+qfile_sort_stream_free (THREAD_ENTRY * thread_p, struct qfile_sort_stream *stream)
+{
+  (void) thread_p;
+  (void) stream;
+}
+
 /* ---------------------------------------------------------------- fixture */
 static XASL_NODE *
 xnode (PROC_TYPE type, int flag = 0)

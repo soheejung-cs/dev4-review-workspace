@@ -1,0 +1,22 @@
+{
+ "name": "PR#9330 (CBRD-28848) work_memory.c — heap-backed 영역의 사용량 보고 계약: C1 보고하면 다음 acquire 가 target 의 나머지를 받는다, C2 보고하지 않으면 그 바이트가 untunable 과 자기 grant 에 두 번 잡혀 다음 acquire 가 그만큼 덜 받는다(query_hash_join.c 의 직렬 벡터 빌드 빠른 길이 이 상태로 채운다), C3 보고 여부와 무관하게 release 뒤 카운터 0",
+ "file": "src/base/work_memory.c",
+ "mode": "server",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [],
+ "requires": [
+  "workmem_area_acquire",
+  "workmem_area_add_used_concurrent",
+  "heap_backed_used_bytes"
+ ],
+ "watch": [
+  "src/base/work_memory.h",
+  "src/base/runtime_memory.h",
+  "src/query/query_hash_join.c"
+ ],
+ "fakes": "runtime_memory.c 의 rtmem_get_untunable_bytes 는 테스트가 정한 값(query_ctx 가 잡은 바이트), 압박·중단 없음, 계정 함수는 빈 몸 — workmem_get_non_workarea_untunable_bytes () 가 u - heap_backed_used_bytes 로 읽는 분기만 쓴다",
+ "origin": "PR#9330 하네스 리뷰 D3 그룹 — hjoin_batch_build_consume 빠른 길 사용량 미보고(findings.D3.json D3-01)",
+ "note": "head a18bd6f5d 실측 2026-12-21: C1·C2·C3 PASS(B 의 grant 40 MiB 대 20 MiB). base 16d60f75e 에는 work_memory.c 가 없다."
+}
