@@ -184,11 +184,25 @@ walk (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE_WALK_FUNCTION pre, void *pr
   return node;
 }
 
+static int g_walks;		/* whole-statement walks */
+static UINT64 g_tree_changes = 1;
+
+/* parse_tree.c (CBRD-29529): the real count moves with every node made or freed; here a scene moves it when it
+ * changes the statement. A revision before CBRD-29529 never calls it */
+UINT64
+parser_tree_change_count (const PARSER_CONTEXT *parser)
+{
+  (void) parser;
+  return g_tree_changes;
+}
+
 PT_NODE *
 parser_walk_tree (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE_WALK_FUNCTION pre_function, void *pre_argument,
 		  PT_NODE_WALK_FUNCTION post_function, void *post_argument)
 {
   int cont = PT_CONTINUE_WALK;
+
+  g_walks++;
 
   return walk (parser, node, pre_function, pre_argument, post_function, post_argument, &cont);
 }
@@ -414,6 +428,7 @@ struct scene
   }
   void add (PT_NODE *pred)
   {
+    g_tree_changes++;
     if (tail == NULL)
       {
 	stmt = pred;
@@ -448,6 +463,7 @@ struct scene
     g_log.clear ();
     g_probes = 0;
     g_total_calls = 0;
+    g_walks = 0;
     return histogram_bind_watch_check (parser, stmt, ws, band, usable);
   }
 };
@@ -794,6 +810,70 @@ TEST_CASE ("memo boundary: when a predicate drops out, the ones after it move up
   CHECK (std::string (ws->name[1]) == "t.c=?");
   CHECK (g_probes == 2);			/* b (fails) and c (slot moved): a came from the memo */
   CHECK (g_total_calls == 2);			/* b (gone) and c (the slot's entry is b's) */
+}
+
+TEST_CASE ("CBRD-29529 K1 head: while the tree stands still a check walks nothing and prices the new values",
+	   "[contract]")
+{
+  scene s (2);
+  two_preds (s);
+  s.bind (0, 5000);
+  s.bind (1, 3000);
+  BIND_WATCH_STATE *ws = new_ws ();
+  bool usable = false;
+
+  CHECK (s.check (ws, 1.5, &usable));
+  CHECK (g_walks == 1);
+  s.bind (0, 50000);
+  CHECK (s.check (ws, 1.5, &usable));
+  CHECK (g_walks == 0);
+  REQUIRE (ws->terms == 2);
+  CHECK (ws->rows[0] == 50000.0);
+  CHECK (ws->rows[1] == 3000.0);
+  CHECK (std::string (ws->name[1]) == "t.b>?");
+}
+
+TEST_CASE ("CBRD-29529 K2 head: a changed tree is walked again, once, and its new predicate is priced", "[contract]")
+{
+  scene s (3);
+  two_preds (s);
+  s.hist ("c");
+  s.bind (0, 5000);
+  s.bind (1, 3000);
+  s.bind (2, 7000);
+  BIND_WATCH_STATE *ws = new_ws ();
+  bool usable = false;
+
+  CHECK (s.check (ws, 1.5, &usable));
+  s.add (cmp (PT_EQ, col ("c"), hv (2)));
+  CHECK (s.check (ws, 1.5, &usable));
+  CHECK (g_walks == 1);
+  REQUIRE (ws->terms == 3);
+  CHECK (ws->rows[2] == 7000.0);
+  CHECK_FALSE (s.check (ws, 1.5, &usable));
+  CHECK (g_walks == 0);
+}
+
+TEST_CASE ("CBRD-29529 K3 head: more predicates than slots are not kept -- every check walks, the first slots are priced",
+	   "[contract]")
+{
+  const int n = BIND_WATCH_MAX_TERMS + 1;
+  scene s (n);
+  s.hist ("a");
+  for (int i = 0; i < n; i++)
+    {
+      s.add (cmp (PT_EQ, col ("a"), hv (i)));
+      s.bind (i, 2000 + i);
+    }
+  BIND_WATCH_STATE *ws = new_ws ();
+  bool usable = false;
+
+  CHECK (s.check (ws, 1.5, &usable));
+  CHECK (g_walks == 1);
+  CHECK_FALSE (s.check (ws, 1.5, &usable));
+  CHECK (g_walks == 1);
+  REQUIRE (ws->terms == BIND_WATCH_MAX_TERMS);
+  CHECK (ws->rows[BIND_WATCH_MAX_TERMS - 1] == 2000.0 + BIND_WATCH_MAX_TERMS - 1);
 }
 
 /* ---------------------------------------------------------------- defect */
