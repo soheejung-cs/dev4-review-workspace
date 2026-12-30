@@ -556,15 +556,37 @@ TOOLBAR_JS = """<script>
 PR_TABLE_HEAD = ('<table><tr><th>PR</th><th>제목 / JIRA</th><th>미해결</th><th>리뷰어</th><th class="col-mine">에이전트 리뷰</th><th>갱신</th>'
                  '<th>TC 테스트</th><th>연동된 테스트케이스</th><th class="col-mine">리뷰 문서(내부망)</th></tr>')
 
+RV_TIP = {'none': '미착수 — 요청됐고 리뷰 이력 없음', 'run': '착수 — 리뷰했으나 승인 전(승인 뒤 다시 요청된 것 포함)',
+          'block': '머지를 막고 있음 — 변경 요청', 'ok': '승인'}
+
+
+def reviewer_lines(latest_reviews, requested, pending=(), inline=False):
+    """리뷰어를 한 줄에 한 명, 상태는 색으로(사용자 지시 2026-12-30 "미착수면 회색 착수한거면 노란색 머지막고있으면 빨간색 승인했으면 초록색",
+    "리뷰어는 각 줄에 한개씩"). 그 전에는 한 사람이 '이름 …'·'이름 미착수'·'이름 승인 전' 필로 두세 번 나왔다.
+    변경 요청은 다시 요청돼도 풀릴 때까지 빨강, 승인 뒤 다시 요청되면 노랑(재확인 중). 글자 상태는 title(마우스를 올리면)과 범례에 둔다."""
+    state = {}
+    for a, st, _ in latest_reviews:
+        if a not in BOTS:
+            state[a] = 'block' if st == 'CHANGES_REQUESTED' else ('ok' if st == 'APPROVED' else 'run')
+    for a in pending:
+        state.setdefault(a, 'run')
+    for a in requested:
+        if a not in state:
+            state[a] = 'none'
+        elif state[a] == 'ok':
+            state[a] = 'run'
+    order = {'block': 0, 'run': 1, 'none': 2, 'ok': 3}
+    return ''.join('<%s class="rv rv-%s%s" title="%s">%s</%s>' % ('span' if inline else 'div', s, ' in' if inline else '', RV_TIP[s], esc(a), 'span' if inline else 'div')
+                   for a, s in sorted(state.items(), key=lambda x: (order[x[1]], x[0])))
+
+
 def pr_row(r):
     """엔진 PR 행 하나 — 사람별 절과 추적 밖 절이 같이 쓴다. data-* 속성으로 툴바의 사람 필터·붉은 행 판정(paint)이 걸린다."""
     owner = r['tracked'][0] if r['tracked'] else None
     unres = ('<span class="%s">%d</span> / %d' % ('bad' if r['unresolved'] else 'ok', r['unresolved'], r['threads_total']))
     if r['unresolved_by']:
         unres += '<div class="muted" style="font-size:11px">' + ', '.join('%s %d' % (esc(a), n) for a, n in sorted(r['unresolved_by'].items(), key=lambda x: -x[1])) + '</div>'
-    rev = ''.join('<span class="pill %s">%s %s</span>' % (esc(st), esc(a), {'APPROVED': '✓', 'CHANGES_REQUESTED': '✗', 'COMMENTED': '…', 'DISMISSED': '–'}.get(st, st)) for a, st, _ in r['latest_reviews'] if a not in BOTS)
-    rev += ''.join('<span class="pill req">%s 미착수</span>' % esc(a) for a in r['requested'])
-    rev += ''.join('<span class="pill pend">%s 승인 전</span>' % esc(a) for a in r.get('pending_approval', []))
+    rev = reviewer_lines(r['latest_reviews'], r['requested'], r.get('pending_approval', []))
     rev += '<div class="muted" style="font-size:11px">decision: %s</div>' % esc(r['decision'])
     # 승인 버튼(사용자 요청 2026-12-09 "리뷰 보드에 승인 버튼 … 승인하면 tc tc ex까지 자동 승인되게") — 내가 작성자가 아니고 아직
     # 승인하지 않은 엔진 PR 에만. 누르면 8827 서버의 POST /act 가 claude-workspace tools/board_action.py approve <PR> 를 돌린다
@@ -574,7 +596,7 @@ def pr_row(r):
         rev += ('<div><button class="btn act" data-act="approve" data-pr="%d" title="엔진 PR 과 바뀐 파일이 있는 TC PR(testcases·private-ex)을 '
                 '%s 계정으로 승인한다">승인</button></div>' % (r['number'], esc(BOARD_ME)))
     ag = ('<span class="ok">✓ %s</span><div class="muted" style="font-size:11px">%d건 · %s</div>' % (esc(r['agent_last']), r['agent_n'], esc('/'.join(r['agent_kinds'])))) if r['agent_n'] else '<span class="warn">아직</span>'
-    tcl = ''.join('<div><a href="%s">%s#%d</a> <span class="muted">미해결 %d/%d%s</span></div>' % (esc(t['url']), esc(t['repo'].split('/')[1].replace('cubrid-testcases','tc')), t['number'], t['unresolved'], t['threads_total'], (' · ' + ','.join(esc(a) + ' 미착수' for a in t['requested'])) if t['requested'] else '') for t in r['linked_tc']) or '<span class="muted">없음</span>'
+    tcl = ''.join('<div><a href="%s">%s#%d</a> <span class="muted">미해결 %d/%d%s</span></div>' % (esc(t['url']), esc(t['repo'].split('/')[1].replace('cubrid-testcases','tc')), t['number'], t['unresolved'], t['threads_total'], (' ' + reviewer_lines([], t['requested'], inline=True)) if t['requested'] else '') for t in r['linked_tc']) or '<span class="muted">없음</span>'
     docs = ''.join('<a href="%s%s">%s</a>' % (DOCS_HTTP_BASE, quote(d), esc(d)) for d in r['docs']) or '<span class="muted">없음</span>'
     others = [a for a in r['assignees'] if a != owner]
     revs = sorted(set(r.get('requested', []) + r.get('pending_approval', []) + r.get('approvers', [])))
@@ -611,6 +633,9 @@ def render(rows, now, orphans=(), outside=()):
     tr:last-child td{border-bottom:0} .n{font-family:"IBM Plex Mono",monospace;white-space:nowrap} .warn{color:var(--warn);font-weight:600}.bad{color:var(--bad);font-weight:600}.ok{color:var(--gate);font-weight:600}
     .pill{display:inline-block;font-family:"IBM Plex Mono",monospace;font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid var(--line);margin:1px 2px 1px 0;white-space:nowrap}
     .pill.APPROVED{color:var(--gate);border-color:var(--gate)}.pill.CHANGES_REQUESTED{color:var(--bad);border-color:var(--bad)}.pill.req{color:var(--warn);border-color:var(--warn)}.pill.pend{color:var(--muted);border-color:var(--muted)}
+    .rv{display:block;width:fit-content;font-family:"IBM Plex Mono",monospace;font-size:11px;line-height:1.5;padding:0 8px;border-radius:999px;margin:2px 0;white-space:nowrap;color:#161a20}
+    .rv.in{display:inline-block;margin:0 2px}
+    .rv-none{background:#d5dae1}.rv-run{background:#f0c93a}.rv-block{background:#c9352f;color:#fff}.rv-ok{background:#23854a;color:#fff}
     a{color:inherit} .docs a{display:block;font-size:12px;font-family:"IBM Plex Mono",monospace;color:var(--gate)} .muted{color:var(--muted)}
     /* 에이전트 리뷰 열은 켜지 않는 한 보이지 않는다 (사용자 지시 2026-10-06: 헷갈린다) */
     /* 내 전용 열(에이전트 리뷰 · 리뷰 문서)은 켜지 않는 한 보이지 않는다 */
@@ -642,7 +667,7 @@ def render(rows, now, orphans=(), outside=()):
              + '<span id="redHint" class="muted" style="font-size:11px">붉은색 = resolve 안 한 코멘트가 남음</span><span style="flex:1"></span>'
              + '<label class="lbl" style="cursor:pointer"><input type="checkbox" id="agentToggle"> 내 전용 열 보기 <span class="muted" style="text-transform:none;letter-spacing:0">에이전트 리뷰 · 리뷰 문서</span></label>'
              + '</div>')
-    h.append('<div class="meta" style="margin:6px 0 2px">누구 차례인가 — <b>미해결 &gt; 0</b>: 작성자 · <b>미해결 0 + 승인자 0</b>: 리뷰어(승인 필요, "승인만 남은 PR") · <b>미해결 0 + 승인자 ≥ 1</b>: 머지 가능. 리뷰어 필 — <span class="pill req">미착수</span> 요청됐고 리뷰 이력 없음 · <span class="pill pend">승인 전</span> 리뷰했으나 승인 안 함(GitHub 은 리뷰 제출 시 요청 목록에서 빼므로 이 상태가 따로 필요하다)</div>')
+    h.append('<div class="meta" style="margin:6px 0 2px">누구 차례인가 — <b>미해결 &gt; 0</b>: 작성자 · <b>미해결 0 + 승인자 0</b>: 리뷰어(승인 필요, "승인만 남은 PR") · <b>미해결 0 + 승인자 ≥ 1</b>: 머지 가능. 리뷰어 색 — <span class="rv rv-none in">미착수</span> <span class="rv rv-run in">착수(승인 전)</span> <span class="rv rv-block in">머지를 막음(변경 요청)</span> <span class="rv rv-ok in">승인</span></div>')
     # 사람별 미완료 PR (사용자 지시 2026-10-06: 업무 부하표 대신 이것)
     # 미완료 = 머지 가능이 아닌 것 — 미해결 스레드가 남았거나 승인자가 0.
     # 본인이 assignee 인 것(=작성자가 움직일 차례)과 본인이 리뷰어인 것(=내가 움직일 차례)을 나눈다.
@@ -687,9 +712,7 @@ def render(rows, now, orphans=(), outside=()):
             owns = sorted(set(t.get('assignees', []) + t.get('tracked', [])))
             apprs = sorted(set(t.get('approvers', [])))
             ready = (not t['unresolved']) and bool(apprs)
-            rev = ''.join('<span class="pill req">%s 미착수</span>' % esc(a) for a in t['requested'])
-            rev += ''.join('<span class="pill pend">%s 승인 전</span>' % esc(a) for a in t.get('pending_approval', []))
-            rev += ''.join('<span class="pill APPROVED">%s ✓</span>' % esc(a) for a in apprs)
+            rev = reviewer_lines([(a, 'APPROVED', None) for a in apprs], t['requested'], t.get('pending_approval', []))
             h.append('<tr class="%s" data-unres="%s" data-ready="%s" data-rev="%s" data-pend="%s" data-own="%s" data-appr="%s"><td class="n"><a href="%s">%s#%d</a></td><td>%s</td><td>%s</td><td class="n">%d/%d</td><td>%s</td></tr>' % (
                 ('unres' if t['unresolved'] else ('ready' if ready else '')), '1' if t['unresolved'] else '0', '1' if ready else '0', esc(','.join(revs)), esc(','.join(pend_revs)), esc(','.join(owns)), esc(','.join(apprs)),
                 esc(t['url']), esc(t['repo'].split('/')[1]), t['number'], esc(t['title']), esc(', '.join(owns)), t['unresolved'], t['threads_total'], rev or '-'))
