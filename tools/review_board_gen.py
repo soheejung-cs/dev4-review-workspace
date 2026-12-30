@@ -189,6 +189,8 @@ def details(repo, num):
     return {'threads_total': d['reviewThreads']['totalCount'], 'unresolved': len(unresolved),
             'unresolved_by': by_author, 'requested': req, 'latest_reviews': latest,
             'approvers': approvers, 'pending_approval': pending,
+            # 다시 요청된 리뷰어는 latestReviews 에서 빠진다 — 판정이 있는 마지막 리뷰는 여기 남는다(리뷰어 색: 변경 요청은 재요청돼도 빨강)
+            'opinions': {a: st for a, (st, _) in opinion.items() if a not in BOTS},
             'decision': d.get('reviewDecision') or '-', 'mergeable': d.get('mergeable') or '-',
             'ci': ci, 'ci_stale': ci_stale, 'ci_runs': ci_runs}
 
@@ -560,7 +562,7 @@ RV_TIP = {'none': '미착수 — 요청됐고 리뷰 이력 없음', 'run': '착
           'block': '머지를 막고 있음 — 변경 요청', 'ok': '승인'}
 
 
-def reviewer_lines(latest_reviews, requested, pending=(), inline=False):
+def reviewer_lines(latest_reviews, requested, pending=(), inline=False, opinions=None):
     """리뷰어를 한 줄에 한 명, 상태는 색으로(사용자 지시 2026-12-30 "미착수면 회색 착수한거면 노란색 머지막고있으면 빨간색 승인했으면 초록색",
     "리뷰어는 각 줄에 한개씩"). 그 전에는 한 사람이 '이름 …'·'이름 미착수'·'이름 승인 전' 필로 두세 번 나왔다.
     변경 요청은 다시 요청돼도 풀릴 때까지 빨강, 승인 뒤 다시 요청되면 노랑(재확인 중). 글자 상태는 title(마우스를 올리면)과 범례에 둔다."""
@@ -568,6 +570,8 @@ def reviewer_lines(latest_reviews, requested, pending=(), inline=False):
     for a, st, _ in latest_reviews:
         if a not in BOTS:
             state[a] = 'block' if st == 'CHANGES_REQUESTED' else ('ok' if st == 'APPROVED' else 'run')
+    for a, st in (opinions or {}).items():     # 다시 요청돼 latest_reviews 에서 빠진 사람의 마지막 판정(PR#9580 xmilex-git 이 회색으로 나왔다)
+        state.setdefault(a, 'block' if st == 'CHANGES_REQUESTED' else ('ok' if st == 'APPROVED' else 'run'))
     for a in pending:
         state.setdefault(a, 'run')
     for a in requested:
@@ -586,7 +590,7 @@ def pr_row(r):
     unres = ('<span class="%s">%d</span> / %d' % ('bad' if r['unresolved'] else 'ok', r['unresolved'], r['threads_total']))
     if r['unresolved_by']:
         unres += '<div class="muted" style="font-size:11px">' + ', '.join('%s %d' % (esc(a), n) for a, n in sorted(r['unresolved_by'].items(), key=lambda x: -x[1])) + '</div>'
-    rev = reviewer_lines(r['latest_reviews'], r['requested'], r.get('pending_approval', []))
+    rev = reviewer_lines(r['latest_reviews'], r['requested'], r.get('pending_approval', []), opinions=r.get('opinions'))
     rev += '<div class="muted" style="font-size:11px">decision: %s</div>' % esc(r['decision'])
     # 승인 버튼(사용자 요청 2026-12-09 "리뷰 보드에 승인 버튼 … 승인하면 tc tc ex까지 자동 승인되게") — 내가 작성자가 아니고 아직
     # 승인하지 않은 엔진 PR 에만. 누르면 8827 서버의 POST /act 가 claude-workspace tools/board_action.py approve <PR> 를 돌린다
