@@ -57,6 +57,34 @@ def classify(d, author=None, repo_dir=''):
     return author, threads
 
 
+def classify_bodies(reviews, issue_comments, author):
+    """리뷰 본문(인라인 스레드가 아닌 리뷰 자체의 글) → [{id, by, state, at, body, class}] (H-229).
+    2026-12-01 PR#8793: 리뷰 본문에 결함 세 곳(재현 질의 포함)이 있었는데 인라인 스레드만 모아 답글이 하나만 다뤘다.
+    class: 그 리뷰 뒤에 작성자의 일반 코멘트나 리뷰가 있으면 '답함', 없으면 '대응 필요'. 승인·빈 본문·작성자 자신의 리뷰는 뺀다."""
+    mine = sorted([c.get('created_at') or '' for c in issue_comments if ((c.get('user') or {}).get('login')) == author]
+                  + [r.get('submitted_at') or '' for r in reviews if ((r.get('user') or {}).get('login')) == author])
+    out = []
+    for r in reviews:
+        by = (r.get('user') or {}).get('login') or '?'
+        body = (r.get('body') or '').strip()
+        if by == author or not body:
+            continue
+        at = r.get('submitted_at') or ''
+        out.append({'id': r.get('id'), 'by': by, 'state': r.get('state'), 'at': at[:10], 'url': r.get('html_url'), 'body': body,
+                    'class': '답함' if any(m > at for m in mine) else '대응 필요'})
+    return out
+
+
+def _rest(path):
+    out = subprocess.run(['gh', 'api', '--paginate', path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    if out.returncode:
+        return []
+    try:        # --paginate 는 페이지마다 배열을 이어 붙인다
+        return [x for page in json.JSONDecoder().decode('[' + out.stdout.replace('][', '],[') + ']') for x in page]
+    except ValueError:
+        return []
+
+
 def collect(pr: int, repo: str = 'CUBRID/cubrid', author: str = None, repo_dir: str = ''):
     o, r = repo.split('/')
     nodes, cur = [], None
@@ -73,7 +101,9 @@ def collect(pr: int, repo: str = 'CUBRID/cubrid', author: str = None, repo_dir: 
     if repo_dir == '':
         repo_dir = os.path.expanduser('~/dev/sources/cubrid')
     author, threads = classify(d, author, repo_dir)
-    return {'pr': pr, 'repo': repo, 'head': d['headRefOid'], 'author': author, 'collected': time.strftime('%Y-%m-%dT%H:%M:%S'), 'threads': threads}
+    bodies = classify_bodies(_rest(f'repos/{repo}/pulls/{pr}/reviews'), _rest(f'repos/{repo}/issues/{pr}/comments'), author)
+    return {'pr': pr, 'repo': repo, 'head': d['headRefOid'], 'author': author, 'collected': time.strftime('%Y-%m-%dT%H:%M:%S'), 'threads': threads,
+            'review_bodies': bodies}
 
 
 def stale_note(t):
@@ -102,6 +132,13 @@ def to_md(data):
             md.append(t['url']); md.append('')
             body = t['first_body'] if cls == '대응 필요' or cls == 'resolved' else t['last_body']
             md += ['> ' + l for l in body.strip().splitlines()[:40]]; md.append('')
+    rb = data.get('review_bodies') or []
+    if rb:
+        md.append(f"## 리뷰 본문 — {len(rb)}건 (대응 필요 {sum(1 for r in rb if r['class'] == '대응 필요')}) — 인라인 스레드가 아니라 리뷰 자체에 쓴 글. 지적이 들어 있는지 읽는다(H-229)")
+        md.append('')
+        for r in rb:
+            md.append(f"### R{r['id']} — {r['by']} {r['at']} {r['state']} · {r['class']}"); md.append(r.get('url') or ''); md.append('')
+            md += ['> ' + l for l in r['body'].splitlines()[:40]]; md.append('')
     return '\n'.join(md)
 
 def main():
@@ -118,6 +155,8 @@ def main():
     ns = sum(1 for t in data['threads'] if t['stale'] and t['class'] != 'resolved')
     print(f"[threads] PR #{a.pr} head {data['head'][:9]}: 대응 필요 {n['대응 필요']} · resolve 대기 {n['resolve 대기']} · resolved {n['resolved']}"
           + (f" · ⚠ 지적 시점 ≠ head {ns}" if ns else '') + f" -> {out}")
+    for r in data.get('review_bodies') or []:
+        if r['class'] == '대응 필요': print(f"  R{r['id']} 리뷰 본문 {r['by']} {r['at']} {r['state']} ({len(r['body'])}자): {r['body'].splitlines()[0][:100]}")
     for t in data['threads']:
         if t['class'] == '대응 필요': print(f"  T{t['idx']} {t['path']}:{t['line']} {t['opened_by']} {t['first_at']}{stale_note(t)}: {t['first_body'].strip().splitlines()[0][:100]}")
 

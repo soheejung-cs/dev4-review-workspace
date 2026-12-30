@@ -60,6 +60,13 @@ description: 적대적 SQL 차분 테스트 — 같은 SQL 세트를 develop·PR
 - 시드마다 표 데이터와 술어가 다르다 — 시드를 바꿔 여러 번. debug 빌드는 검사당 1초 남짓.
 - **검증 이력**: 2026-11-04 .52 — develop `2ca10ed03` debug 위반 0 / 8-11 빌드 `9217b50ef` 600검사 위반 5(전부 외부 조인의 null 채움 쪽에 상관된 EXISTS/NOT EXISTS, 그 사이 고쳐진 결함) — 빌드 간 A/B 가 우연히 찾았던 결함을 기준 빌드 없이 잡았다.
 
+## 2-2. 한 질의를 다시 읽히는 꼴로 — 변형 오라클 (`tools/difftest/forms.py`, 2026-12-30)
+질의를 직접 실행한 행 수와, 같은 질의를 **뷰로 저장해 읽기 · 유도 테이블 · CTAS · prepare/execute · ORDER BY 를 뗀 이웃 질의를 바로 뒤에 실행**한 결과가 맞물리는지 본다. 기준 빌드가 필요 없다.
+- **언제**: 질의 재작성·의미 검사·이름 해석·plan cache 를 고친 PR 은 고친 질의 꼴을 이 도구로 돌린다. 재작성이 트리에서 노드를 지우거나 옮기면, 직접 실행은 트리에 캐시된 표시로 맞게 나오고 문자열로 다시 읽히는 쪽(뷰 정의·plan cache 키)에서 틀린다.
+- **실행**: `python3 tools/difftest/forms.py --install <설치본> --setup setup.sql --q "select …" [--q …] [--qfile f]` → 질의마다 `PASS`/`FAIL`(어긋난 꼴)/`CRASH`(csql 이 신호로 끝남)/`ERR`(직접 실행이 오류).
+- **확인된 것**(2026-12-30): PR#9629 의 수정 전 헤드에서 리뷰어가 찾은 뷰 3행·plan cache 공유를 `FAIL view, prepared, neighbor` 로 잡고, develop 의 식 형태(`order by sum (c) + 1`, CBRD-29562 계열)도 FAIL 로 낸다. 근본 수정 시험판의 유도 테이블 크래시를 CRASH 로 찾았다.
+- **한계**: LIMIT·ORDERBY_NUM 이 있으면 이웃 질의를 건너뛴다. 선택 목록에 같은 이름의 열이 둘이면 view·ctas 가 ERR — `--allow-err`.
+
 ## 3. 함정 (전부 실제로 데인 것, 2026-10-07)
 - `csql -i -` 미지원 → 임시 파일. "Too many prepared statements" → 문장마다 `DEALLOCATE PREPARE`.
 - 바인드 수 불일치는 조용히 다른 오류로 보인다 — 생성기가 `?` 를 세게 한다.

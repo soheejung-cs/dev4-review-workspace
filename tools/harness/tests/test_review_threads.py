@@ -65,6 +65,18 @@ class ThreadsTest(unittest.TestCase):
         self.assertEqual(sum('⚠ 지적 시점' in l for l in heads), 2)           # resolved 스레드에는 달지 않는다
         self.assertEqual([t['class'] for t in ts], ['대응 필요', 'resolved', 'resolve 대기'])
 
+    def test_review_bodies(self):
+        revs = [{'id': 1, 'user': {'login': 'rev'}, 'state': 'COMMENTED', 'body': '세 곳에 결함', 'submitted_at': '2026-12-01T01:00:00Z'},
+                {'id': 2, 'user': {'login': 'rev'}, 'state': 'APPROVED', 'body': '', 'submitted_at': '2026-12-01T02:00:00Z'},
+                {'id': 3, 'user': {'login': 'me'}, 'state': 'COMMENTED', 'body': '내 글', 'submitted_at': '2026-12-01T03:00:00Z'},
+                {'id': 4, 'user': {'login': 'bot'}, 'state': 'COMMENTED', 'body': '요약', 'submitted_at': '2026-12-01T04:00:00Z'}]
+        b = RT.classify_bodies(revs, [], 'me')
+        self.assertEqual([(x['id'], x['class']) for x in b], [(1, '답함'), (4, '대응 필요')])      # 1 은 내 리뷰(03:00)가 뒤에 있다
+        b = RT.classify_bodies(revs[:1], [{'user': {'login': 'me'}, 'created_at': '2026-12-01T00:30:00Z'}], 'me')
+        self.assertEqual(b[0]['class'], '대응 필요')                                               # 내 코멘트가 리뷰보다 앞
+        md = RT.to_md({'pr': 1, 'head': 'a' * 40, 'collected': 'now', 'author': 'me', 'threads': [], 'review_bodies': b})
+        self.assertIn('## 리뷰 본문 — 1건 (대응 필요 1)', md)
+
     def test_no_original_commit(self):
         t = thread('a.c', '')
         t['comments']['nodes'][0]['originalCommit'] = None
