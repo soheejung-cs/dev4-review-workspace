@@ -2,6 +2,7 @@
 
 사용자 지시 2026-12-16 "코드를 짜거나 패치할때 덧붙이지 말고 근본적 문제를 지적해 줬으면 좋겠음", 승인(§7 1~9 "이건 전부 승인한다").
 사용자 결정 2026-12-16 Q1 "첫 달은 참고로 두자" → GRACE_UNTIL 까지는 참고 출력, 그 다음 날부터 실패(게이트)·requery(판정기).
+사용자 결정 2026-12-30: 유예를 끝냈다(GRACE_UNTIL = 2026-12-29) — 지금은 실패·requery.
                Q2 "설계 판정으로 게시해" → finding.additive_patch 는 `[설계 판정]` 으로 게시(comment_header 가 원인 자리 → 고친 자리를 붙인다).
 
   plan ⑩   ⑩-1 결함 재현(develop_repro=reproduced)인데 root_cause 가 없거나 not_applicable
@@ -12,6 +13,8 @@
                없으면 pattern_sites 가 하나 이상
            ⑩-7 how_confirmed=static 뿐인데 tests 에 kind=root-only(원인만 고친 빌드로 재현이 사라짐)가 없음 — 늘 참고(#183)
            ⑩-8 결함 재현인데 alternatives 에 kind=structural|removal 이 없음(실험 #171: 구조안 칸이 없으면 나오지 않았다)
+           ⑩-9 결함 재현인데 root_cause.introduced_by(결함 꼴을 들여온 커밋)가 없음, 또는 prior_fix=true(그 커밋이 같은 증상을 막으려던 수정)인데
+               채택한 대안이 structural·removal 이 아니고 questions 에 그 결정이 없음(2026-12-30 PR#9629)
            (⑩-5 덧붙이기 신호는 additive_signal.py — 늘 참고)
   finding  category=버그 가능성·설계 판정이면 fix_level, 버그 가능성이고 중요도 높음·중간이면 root_cause·pattern_sites,
            fix_level=symptom 이면 why_not_root. additive_patch 는 {patched_site, cause_site, evidence} 가 있어야 하고 [설계 판정] 으로.
@@ -21,7 +24,7 @@ import datetime
 import re
 from typing import Dict, Iterable, List, Optional, Tuple
 
-GRACE_UNTIL = datetime.date(2027, 1, 16)      # 사용자 결정 Q1(2026-12-16): 이 날까지 참고, 다음 날부터 실패
+GRACE_UNTIL = datetime.date(2026, 12, 29)     # 유예 끝 — 사용자 결정 2026-12-30("지금 하네스 수정안 진행 하렴": PR#9629 의 증상 자리 덧붙이기 뒤). 처음 값은 2027-01-16(Q1, 2026-12-16)
 ROLES = ('root-fix', 'pattern-fix', 'defense', 'symptom-guard', 'cleanup', 'test-hook')
 AUTO_ID = r'^(?:LINT|ORBUF|OR-BUF|MEAS|AUTO)[-_]'   # 도구가 낸 findings.auto.json 의 id 접두
 MIN_WHY = 40                                  # fix_site_why 하한 — 한 문장으로 '왜 원인 자리를 안 고치나' 를 쓰는 길이(초안 §2.2 ⑩-3)
@@ -81,6 +84,16 @@ def plan_issues(plan: Dict, g=None, repo: str = '', read_body=None) -> Tuple[Lis
             if missing:
                 issues.append('⑩-6 pattern_symbols %s 의 호출자·사용자 중 pattern_sites 에 판정이 없는 것: %s'
                               % (', '.join(syms), ', '.join(missing[:12]) + (' …' if len(missing) > 12 else '')))
+        intro = rc.get('introduced_by')
+        if not intro:
+            issues.append('⑩-9 root_cause.introduced_by 가 없다 — 결함 꼴을 들여온 커밋을 `git log -S`·blame 으로 찾아 적는다(못 찾으면 "unknown: <찾은 방법>"). '
+                          '그 커밋이 같은 증상을 막으려던 수정이면 prior_fix=true')
+        elif isinstance(intro, dict) and intro.get('prior_fix'):
+            chosen = {a.get('kind') for a in plan.get('alternatives') or [] if a.get('chosen')}
+            asked = any(re.search(r'구조|structural|덧붙|앞 수정|prior', str(q)) for q in plan.get('questions') or [])
+            if not chosen & {'structural', 'removal'} and not asked:
+                issues.append('⑩-9 introduced_by.prior_fix=true — 앞 수정(%s)이 같은 증상을 막으려던 것이다. 그 분기에 조건을 더하는 안 대신 구조안을 '
+                              '채택하거나, 국소안을 고르는 이유를 questions 로 사용자에게 묻는다' % intro.get('commit', '?'))
         conf = (rc.get('cause') or {}).get('how_confirmed')
         if conf == 'static' and not any(t.get('kind') == 'root-only' for t in plan.get('tests') or []):
             notes.append('⑩-7 원인을 정적으로만 확정했다 — "원인만 고친 빌드로 재현이 사라짐" 시험(tests kind=root-only)을 권한다(#183)')

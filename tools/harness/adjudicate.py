@@ -141,7 +141,7 @@ def adjudicate(repo: str, g: CodeGraph, changed: Dict[str, List[int]], findings:
                     obligations['graph_supports'] = any(v > 0 for v in pair.values())
                     if obligations['graph_supports'] is False: reasons.append(f'그래프 상 관문 짝은 균형({pair}) — 주장과 모순(조건 분기 확인 필요)')
         # 근본 원인 칸(harness/근본원인-우선.md) — fix_level·root_cause·pattern_sites·why_not_root, additive_patch 는 [설계 판정] 으로(Q2).
-        # 사용자 결정 Q1: 2027-01-16 까지는 참고 이유로만 남기고 status 를 바꾸지 않는다(root_cause.GRACE_UNTIL)
+        # root_cause.GRACE_UNTIL 까지는 참고 이유로만 남기고 status 를 바꾸지 않는다(2026-12-30 유예 종료 — 지금은 requery)
         rc_block, rc_note = RCM.finding_check(f)
         reasons += rc_block + rc_note
         obligations['root_cause_ok'] = not rc_block

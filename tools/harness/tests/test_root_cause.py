@@ -10,7 +10,8 @@ from tools.harness import root_cause as RC
 REPRO = {'result': 'reproduced'}
 ALTS = [{'name': 'a', 'pros': 'p', 'why_not_or_chosen': 'w', 'kind': 'local', 'chosen': True}, {'name': 'b', 'pros': 'p', 'why_not_or_chosen': 'w', 'kind': 'structural'}]
 RCAUSE = {'cause': {'site': 'src/q.c:qo_x (STEP 2)', 'statement': 's', 'how_confirmed': 'dynamic'}, 'fix_site': 'cause',
-          'pattern': 'p', 'pattern_sites': [{'site': 'src/q.c:qo_x', 'verdict': 'fixed-here'}]}
+          'pattern': 'p', 'pattern_sites': [{'site': 'src/q.c:qo_x', 'verdict': 'fixed-here'}],
+          'introduced_by': {'commit': 'abc1234', 'what': 'w'}}
 
 
 def plan(**kw):
@@ -70,8 +71,21 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([RC._fn_name(s) for s in ('a.c:fn', 'a.c:fn ()', 'a.c:120', 'a.c:ns::m (x)')], ['fn', 'fn', '', 'ns::m'])
 
     def test_grace_date(self):
-        self.assertFalse(RC.enforced(datetime.date(2027, 1, 16)))
-        self.assertTrue(RC.enforced(datetime.date(2027, 1, 17)))
+        self.assertFalse(RC.enforced(RC.GRACE_UNTIL))
+        self.assertTrue(RC.enforced(RC.GRACE_UNTIL + datetime.timedelta(days=1)))
+        self.assertTrue(RC.enforced(datetime.date(2026, 12, 30)))      # 사용자 결정 2026-12-30: 유예 종료
+
+    def test_introduced_by(self):
+        rc = {k: v for k, v in RCAUSE.items() if k != 'introduced_by'}
+        self.assertTrue(any(x.startswith('⑩-9') for x in RC.plan_issues(plan(root_cause=rc))[0]))
+        self.assertEqual(RC.plan_issues(plan(root_cause=dict(RCAUSE, introduced_by='unknown: git log -S 로 못 찾음')))[0], [])
+        # 앞 수정이 같은 증상을 막으려던 것(PR#9629: CBRD-22578 의 삭제 목록) — 국소안을 고르면 막고, 구조안을 고르거나 물으면 통과
+        prior = dict(RCAUSE, introduced_by={'commit': 'a9bc184cb', 'what': 'w', 'prior_fix': True})
+        local = [dict(a, chosen=(a.get('kind') == 'local')) for a in ALTS]
+        struct = [dict(a, chosen=(a.get('kind') == 'structural')) for a in ALTS]
+        self.assertTrue(any('prior_fix' in x for x in RC.plan_issues(plan(root_cause=prior, alternatives=local))[0]))
+        self.assertEqual(RC.plan_issues(plan(root_cause=prior, alternatives=struct))[0], [])
+        self.assertEqual(RC.plan_issues(plan(root_cause=prior, alternatives=local, questions=['앞 수정 자리에 조건을 더할까 구조를 바꿀까']))[0], [])
 
 
 BUG = {'id': 'G1-1', 'category': '버그 가능성', 'importance': '중간', 'severity': 'non-blocking'}
@@ -80,9 +94,9 @@ BUG = {'id': 'G1-1', 'category': '버그 가능성', 'importance': '중간', 'se
 class FindingTest(unittest.TestCase):
     def test_grace_then_block(self):
         f = dict(BUG)
-        b, n = RC.finding_check(dict(f), datetime.date(2026, 12, 20))
+        b, n = RC.finding_check(dict(f), RC.GRACE_UNTIL)
         self.assertEqual(b, [])
-        self.assertTrue(n and all(x.startswith('참고(2027-01-16') for x in n))
+        self.assertTrue(n and all(x.startswith('참고(%s' % RC.GRACE_UNTIL.isoformat()) for x in n))
         b, _ = RC.finding_check(dict(f), datetime.date(2027, 1, 17))
         self.assertEqual(len(b), 3)                  # fix_level·root_cause·pattern_sites
 

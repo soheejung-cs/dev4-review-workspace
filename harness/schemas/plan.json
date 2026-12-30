@@ -394,7 +394,7 @@
   },
   "root_cause": {
    "type": "object",
-   "description": "결함 수정의 증상 → 원인 사슬과 고치는 자리 — 정본 harness/근본원인-우선.md. develop_repro.result=reproduced 이면 게이트 ⑩ 이 본다(사용자 결정 2026-12-16 Q1: 2027-01-16 까지 참고, 그 뒤 실패)",
+   "description": "결함 수정의 증상 → 원인 사슬과 고치는 자리 — 정본 harness/근본원인-우선.md. develop_repro.result=reproduced 이면 게이트 ⑩ 이 본다(사용자 결정 2026-12-30: 유예 종료 — 실패)",
    "properties": {
     "symptom": {
      "type": "object",
@@ -526,6 +526,40 @@
     "not_applicable": {
      "type": "string",
      "description": "결함이 아닌 작업(기능·성능)일 때만 — 이유"
+    },
+    "introduced_by": {
+     "description": "결함 꼴(증상을 만드는 코드)을 들여온 커밋 — `git log -S '<그 줄>'`·blame 으로 찾는다. 그 커밋이 같은 증상을 막으려던 수정이면 prior_fix=true: 앞 수정이 증상 자리 덧붙이기였다는 신호이므로 그 분기에 조건을 더하지 않고 구조안(alternatives kind=structural·removal)을 채택하거나 기각 이유를 사용자에게 묻는다(게이트 ⑩-9, 2026-12-30 PR#9629: CBRD-22578 이 만든 삭제 목록에 종류 하나를 더해 뷰가 틀렸다). 못 찾으면 문자열 \"unknown: <찾은 방법>\"",
+     "oneOf": [
+      {
+       "type": "string",
+       "pattern": "^unknown: .{10,}"
+      },
+      {
+       "type": "object",
+       "required": [
+        "commit",
+        "what"
+       ],
+       "properties": {
+        "commit": {
+         "type": "string",
+         "description": "커밋 해시(7자 이상)"
+        },
+        "issue": {
+         "type": "string",
+         "description": "그 커밋의 이슈 키·PR"
+        },
+        "what": {
+         "type": "string",
+         "description": "그 커밋이 무엇을 하려던 것인가(한 문장)"
+        },
+        "prior_fix": {
+         "type": "boolean",
+         "description": "같은 증상(같은 오류·같은 크래시 자리)을 막으려던 수정인가"
+        }
+       }
+      }
+     ]
     }
    }
   }
