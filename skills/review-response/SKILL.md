@@ -7,7 +7,7 @@ description: 내 PR 에 달린 리뷰 코멘트(봇·사람)에 대응하는 규
 
 > 도구(dev4-review-workspace 루트에서): 수집 `python3 -m tools.harness.review_threads --pr <PR>`(미해결을 **대응 필요**(리뷰어가 마지막)와 **resolve 대기**(작성자가 마지막)로 갈라 `threads.md/json`, 2026-09-30) · 답글 `python3 -m tools.harness.review_reply --pr <PR> --draft <replies.md>`(기본 dry-run: 초안 `## T<idx>` 절 ↔ 스레드 매핑표, 승인 뒤 `--post`) · 새 지적의 인라인 게시 `python3 -m tools.harness.post_review`(머리말이 초안 형식의 정본). 도구가 고장 났을 때만 원시 명령: 수집 `gh api repos/CUBRID/cubrid/pulls/<n>/comments --paginate`(스레드마다 `original_commit_id` 가 있다), 답글 `gh api repos/CUBRID/cubrid/pulls/<n>/comments/<root_id>/replies -X POST -F body=@reply.md`.
 
-> **서브에이전트 (2026-10-08)**: 수집 `harness-threads`, 결함 주장의 재현 `harness-repro`, 게시 전 **`harness-gatekeeper`**(재현 절차 완전성·층 태그·울타리·길이·제품명·한국어), 게시 후 `harness-auditor`(§6·§7). 띄울지의 기본값은 `harness-review` 「서브에이전트 구성」(메인 세션이 Opus 면 사슬, 그 밖은 단일 세션 — 사용자 결정 2026-10-27). 정의·흐름은 `agents/README.md`.
+> **서브에이전트 (2026-10-08)**: 수집 `harness-threads`, 결함 주장의 재현 `harness-repro`, 게시 전 **`harness-gatekeeper`**(재현 절차 완전성·층 태그·울타리·길이·제품명·한국어), 게시 후 `harness-auditor`(§6·§7). 띄울지의 기본값은 `harness-review` 「서브에이전트 구성」(메인 세션이 Opus·Fable 이면 사슬, 그 밖은 단일 세션 — 사용자 결정 2026-10-27, Fable 은 2026-12-30). 정의·흐름은 `agents/README.md`.
 
 ## 0. 누구 PR 인가
 - **내 PR**(PR author 가 현재 `gh` 로그인 사용자): 수정 가능. 답글 → 작성자가 **봇이면 resolve**, **사람이면 그 리뷰어가 PR 을 승인한 상태이고 마지막 글이 우리 답글일 때만 resolve**(#216, 사용자 지시 2026-12-30 — 승인하지 않은 리뷰어의 스레드는 리뷰어가 닫는다).

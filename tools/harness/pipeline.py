@@ -146,6 +146,7 @@ def n_additive(c, a):
         md += ['- ⁺ ' + AS.note(r) for r in flags]
     if gw.get('new') or not gw.get('ran'):
         md += ['- ' + n for n in GW.notes(gw)]
+    md += ['- ' + n for n in AS.concurrency_notes(AS.concurrency_signals(c.get('diff', '')))]     # lock-free 변경·더해진 sleep (2026-12-30)
     c['additive_md'] = ('## 덧붙이기 신호·새 경고 (참고 — 결정론, 판정 아님)\n'
                         '원인 자리가 아닌 함수에 조건이 늘었으면, 이 PR 의 수정 자리가 원인 자리인지 본다 — 증상 자리 덧붙이기면 `[설계 판정]` 으로 낸다'
                         '(finding 의 `additive_patch`, 정본 `harness/근본원인-우선.md`).\n' + '\n'.join(md) + '\n') if md else ''

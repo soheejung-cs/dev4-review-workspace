@@ -103,3 +103,76 @@ if __name__ == '__main__':
                                                        r['branches_removed'], r['net_conds']))
     for r in flagged(rows):
         print('⁺ ' + note(r))
+
+
+# ── 동시성 신호(2026-12-30, 사용자 결정 "사람 리뷰를 필수로 하는 규칙은 넣는게 좋겠어" · sleep 신호 "응 상관 없어") ─────────────
+# lock-free·원자 연산·메모리 순서를 바꾸는 줄: 에이전트는 그 정확성을 단정하지 않고 사람 리뷰를 필수로 한다(자가진화 #220,
+#   근거 하네스-작성-규칙 R-35 — 시험·새니타이저 통과가 그 리뷰를 대신하지 않는다). 게이트는 plan 의 questions 에 그 결정이 없으면 막는다.
+# 더해진 sleep·yield: 경쟁을 기다림으로 넘기는 수정일 수 있다(R-34). 참고로만 알린다.
+LOCKFREE = re.compile(r'\bATOMIC_(?:TAS|CAS|INC|LOAD|STORE)\w*|\bstd::atomic\b|\bmemory_order_\w+|\b__sync_\w+|\b__atomic_\w+'
+                      r'|\bcompare_exchange_(?:weak|strong)\b|\bMEMORY_BARRIER\b|\blf_\w+\s*\(|\bLF_[A-Z]\w+')
+SLEEP = re.compile(r'\b(?:thread_sleep|usleep|nanosleep|sleep|sched_yield|pthread_yield)\s*\(|\bsleep_for\s*\(')
+LOCKFREE_ASKED = re.compile(r'lock-?free|원자|atomic|메모리 순서|memory order', re.I)
+
+
+def concurrency_signals(diff_text: str) -> Dict[str, List[Dict]]:
+    """{'lockfree': [{file, line, sign, text}], 'sleep': [{file, line, text}]} — 엔진 소스(src/ 의 .c·.h·.cpp·.hpp)의 바뀐 줄만.
+    lockfree 는 더한 줄과 뺀 줄 모두(원자 연산을 지우는 것도 변경이다), sleep 은 더한 줄만. 주석·문자열 안은 세지 않는다."""
+    out = {'lockfree': [], 'sleep': []}
+    f, new, old, in_block = None, 0, 0, False
+    for line in diff_text.split('\n'):
+        if line.startswith('+++ '):
+            f = line[6:] if line.startswith('+++ b/') else None
+            if f and not re.match(r'^src/.*\.(?:c|h|cpp|hpp|cc|i)$', f):
+                f = None
+            continue
+        m = re.match(r'^@@ -(\d+)(?:,\d+)? \+(\d+)', line)
+        if m:
+            old, new, in_block = int(m.group(1)), int(m.group(2)), False
+            continue
+        if f is None or line.startswith('---') or not line[:1] in '+- ':
+            continue
+        sign, code = line[:1], line[1:]
+        s = code.strip()
+        if s.startswith('/*') and '*/' not in s:
+            in_block = True
+        comment = in_block or s.startswith(('//', '*', '/*'))
+        if in_block and '*/' in s:
+            in_block = False
+        if not comment:
+            body = _strip(re.sub(r'/\*.*?\*/|//.*$', '', code))
+            if sign in '+-' and LOCKFREE.search(body):
+                out['lockfree'].append({'file': f, 'line': new if sign == '+' else old, 'sign': sign, 'text': s[:120]})
+            if sign == '+' and SLEEP.search(body):
+                out['sleep'].append({'file': f, 'line': new, 'text': s[:120]})
+        if sign != '-':
+            new += 1
+        if sign != '+':
+            old += 1
+    return out
+
+
+def concurrency_notes(sig: Dict[str, List[Dict]]) -> List[str]:
+    notes = []
+    lf = sig.get('lockfree') or []
+    if lf:
+        files = sorted({r['file'] for r in lf})
+        notes.append('⚠ lock-free·원자 연산 변경 %d줄(%s; 예: %s:%d `%s`) — 정확성을 단정하지 않는다. 사람 리뷰가 필수다: PR 본문·보고에 이 변경을 따로 '
+                     '적고 "결함 없음"·"안전하다" 고 쓰지 않는다. 시험·모델 검사 통과는 그 리뷰를 대신하지 않는다(자가진화 #220)'
+                     % (len(lf), ', '.join(files[:4]), lf[0]['file'], lf[0]['line'], lf[0]['text'][:60]))
+    sl = sig.get('sleep') or []
+    if sl:
+        notes.append('sleep·yield 를 더한 줄 %d(%s:%d `%s`) — 경쟁을 기다림으로 넘기는 수정이 아닌가: 기다리는 상태를 알리는 신호(조건 변수·세대 번호)로 '
+                     '바꿀 수 있는지, 상한을 넘으면 무엇이 되는지 적는다(참고)' % (len(sl), sl[0]['file'], sl[0]['line'], sl[0]['text'][:60]))
+    return notes
+
+
+def lockfree_gate_issue(sig: Dict[str, List[Dict]], plan: Dict) -> Optional[str]:
+    """게이트용 — lock-free 변경이 있는데 plan.questions 에 그 변경을 사람에게 묻는 항목이 없으면 사유 문장, 아니면 None."""
+    if not sig.get('lockfree'):
+        return None
+    if any(LOCKFREE_ASKED.search(str(q)) for q in plan.get('questions') or []):
+        return None
+    return ('lock-free·원자 연산을 바꾸는 줄이 %d개인데 plan.questions 에 그 변경을 사람에게 묻는 항목이 없다 — 어느 연산·메모리 순서를 어떻게 '
+            '바꾸는지 적어 사용자에게 묻고, PR 에서 사람 리뷰를 받는다(자가진화 #220, 사용자 결정 2026-12-30)' % len(sig['lockfree']))
+

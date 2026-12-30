@@ -92,6 +92,7 @@ python3 -m tools.harness.implement_gate --plan <out>/plan.json [--base HEAD|upst
 
 | 단계 | 원칙 | 이럴 때 → 번호 |
 |---|---|---|
+| S2 | 동시성 #220 | lock-free·원자 연산·메모리 순서를 바꾸면 plan `questions` 에 어느 연산을 어떻게 바꾸는지 적어 묻는다(게이트 (11)), 정확성을 단정하지 않고 PR 본문에 따로 적어 사람 리뷰를 받는다. 기다림(sleep)으로 경쟁을 넘기지 않는다 |
 | S0 | P-01·P-02 들여온 커밋 | 결함 꼴을 만든 줄의 커밋을 `git log -S`·blame 으로 열어 plan `root_cause.introduced_by` 에(게이트 ⑩-9). 같은 증상을 막으려던 수정이면 그 분기에 얹지 않는다(PR#9629 — CBRD-22578 의 삭제 목록) |
 | S0 | P-01 증상 ≠ 원인 | 동시 실행 크래시가 실행마다 다른 자리 #090 · 다른 머지에 가려 재현 안 됨 #196 · 이슈 전제가 반증됨 #047 · 실패 꼴 하나로 보고된 크래시 #107(P-03) |
 | S0 | 리뷰 대응 준비 | TC PR 스레드도 #173 · develop 머지 뒤 trace 문자열 #182 |
@@ -119,4 +120,4 @@ python3 -m tools.harness.implement_gate --plan <out>/plan.json [--base HEAD|upst
 
 ## 여러 에이전트로 쪼갤 때
 **수집(팩 만들기·심볼 조회·로그 읽기)은 낮추고, plan 판정·자기 리뷰·게이트 해석은 유지**한다 —
-[`harness/모델-선택.md`](../../harness/모델-선택.md). 띄울지의 기본값은 `harness-review` 「서브에이전트 구성」(Opus 일 때만, 그것도 병렬·대규모일 때만 사슬 — 사용자 결정 2026-10-27).
+[`harness/모델-선택.md`](../../harness/모델-선택.md). 띄울지의 기본값은 `harness-review` 「서브에이전트 구성」(Opus·Fable 일 때만, 그것도 병렬·대규모일 때만 사슬 — 사용자 결정 2026-10-27).

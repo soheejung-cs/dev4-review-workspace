@@ -370,6 +370,13 @@ def main():
     for r in flags:
         res['checks'].setdefault('additive-note', []).append(AS.note(r, bool(causes)))
     res['additive_flag'] = bool(flags)
+    # (11) 동시성 신호 — lock-free·원자 연산 변경은 사람 리뷰가 필수다(plan.questions 에 묻는 항목이 없으면 실패), 더해진 sleep 은 참고
+    csig = AS.concurrency_signals(diff_text)
+    for m in AS.concurrency_notes(csig):
+        res['checks'].setdefault('concurrency-note', []).append(m)
+    lf_issue = AS.lockfree_gate_issue(csig, plan)
+    if lf_issue:
+        fail('lockfree-review', lf_issue)
     if g_after is not None and changed_files:
         ranges = {}
         for f, lns in changed_lines.items():

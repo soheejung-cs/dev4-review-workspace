@@ -61,3 +61,32 @@ class AdditiveSignalTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ConcurrencySignalTest(unittest.TestCase):
+    """lock-free 변경은 사람 리뷰 필수(자가진화 #220), 더해진 sleep 은 참고 — 2026-12-30."""
+    DIFF = '''+++ b/src/query/xasl_cache.c
+@@ -10,3 +10,6 @@ f (void)
+   int a;
++  if (!ATOMIC_CAS_32 (&e->cnt, old, old + 1))
++    thread_sleep (1);
+-  x = ATOMIC_LOAD_64 (&e->t);
++  /* ATOMIC_INC_32 in a comment is not a change */
++  er_log ("sleep (1) in a string");
++++ b/docs/note.md
+@@ -1,1 +1,2 @@
++std::atomic<int> x;
+'''
+
+    def test_signals(self):
+        s = AS.concurrency_signals(self.DIFF)
+        self.assertEqual([(r['sign'], r['line']) for r in s['lockfree']], [('+', 11), ('-', 11)])
+        self.assertEqual([r['line'] for r in s['sleep']], [12])
+        n = AS.concurrency_notes(s)
+        self.assertTrue(n[0].startswith('⚠ lock-free') and 'sleep' in n[1])
+
+    def test_gate(self):
+        s = AS.concurrency_signals(self.DIFF)
+        self.assertIn('questions', AS.lockfree_gate_issue(s, {'questions': ['구조안으로 갈까요']}))
+        self.assertIsNone(AS.lockfree_gate_issue(s, {'questions': ['CAS 를 ATOMIC_CAS_32 한 번으로 바꾸는 lock-free 변경을 사람 리뷰로 확인받을까요']}))
+        self.assertIsNone(AS.lockfree_gate_issue({'lockfree': [], 'sleep': []}, {}))
