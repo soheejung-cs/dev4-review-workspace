@@ -1,0 +1,42 @@
+{
+ "name": "PR#9699 (CBRD-29640) pt_coerce_expression_argument () -- a NULL mate gives the other operand no type: a bind keeps the domain of its position, an expression over a bind gets no CAST",
+ "requires": [
+  "pt_coerce_expression_argument",
+  "pt_preset_hostvar_domain"
+ ],
+ "file": "src/parser/type_checking.c",
+ "mode": "cs",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [
+  "src/parser/parser_support.c",
+  "src/parser/parse_dbi.c",
+  "src/parser/parse_tree.c",
+  "src/parser/parse_tree_cl.c",
+  "src/base/language_support.c",
+  "src/base/intl_support.c",
+  "src/base/chartype.c",
+  "src/object/object_domain.c",
+  "src/object/object_primitive.c",
+  "src/object/object_domain_convert.cpp",
+  "src/query/domain_rules.c",
+  "src/query/numeric_opfunc.c",
+  "src/compat/db_macro.c",
+  "src/base/memory_alloc.c",
+  "src/base/system_parameter.c"
+ ],
+ "watch": [
+  "src/parser/parse_dbi.c",
+  "src/parser/parser_support.c"
+ ],
+ "fakes": "진짜: type_checking.c(TU: pt_coerce_expression_argument·pt_preset_hostvar_domain·pt_wrap_with_cast_op — hooks.cpp 의 ut_coerce_arg 가 직접 부른다)와 type_checking.false_subquery_print 의 extra 전부. 가짜: 그 suite 와 같다(오류 칸 하나, 환경 변수 없음). 트리: PT_HOST_VAR(MAYBE, index 0) 와 그것을 쓴 PT_PLUS(MAYBE), 위치 배열 host_var_expected_domains 는 케이스가 직접 둔다.",
+ "note": "2027-01-01: head 3dabfcc4f 4/4 PASS, base 2ca7983be 1/4(N1·N2·N3 FAIL = 고친 꼴, N4 대조 PASS).",
+ "origin": {
+  "pr": 9699,
+  "jira": "CBRD-29640",
+  "date": "2027-01-01",
+  "reviewed_head": "3dabfcc4f",
+  "base": "2ca7983be"
+ }
+}
