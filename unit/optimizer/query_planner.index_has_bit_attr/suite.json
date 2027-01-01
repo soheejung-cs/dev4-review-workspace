@@ -1,0 +1,27 @@
+{
+ "name": "index has BIT attr -- qo_index_has_bit_attr () looks at the key of the index only: for a function index the function result and the attr_index_start columns, not the arguments listed after them nor the terminating NULL",
+ "file": "src/optimizer/query_planner.c",
+ "mode": "cs",
+ "seams": [],
+ "appendix": "hooks.cpp",
+ "test": "test.cpp",
+ "extra": [
+  "src/object/object_primitive.c"
+ ],
+ "watch": [
+  "src/object/class_object.h",
+  "src/optimizer/query_graph.h"
+ ],
+ "fakes": "none",
+ "note": "",
+ "origin": {
+  "pr": 9705,
+  "jira": "CBRD-29652",
+  "finding": "self-review contract suite",
+  "reviewed_head": "c0d9ac75a",
+  "date": "2027-01-01"
+ },
+ "requires": [
+  "qo_index_has_bit_attr"
+ ]
+}

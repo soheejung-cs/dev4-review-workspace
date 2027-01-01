@@ -1,0 +1,26 @@
+{
+ "name": "BIT domain code set -- the two parse tree data type to domain functions give BIT and BIT VARYING the raw bits code set whatever the units say; CHAR and VARCHAR keep their units",
+ "file": "src/parser/parse_dbi.c",
+ "mode": "cs",
+ "seams": [],
+ "test": "test.cpp",
+ "extra": [
+  "src/object/object_primitive.c"
+ ],
+ "watch": [
+  "src/parser/parse_tree.h",
+  "src/object/object_domain.h"
+ ],
+ "fakes": "tp_domain_new (a zeroed domain)",
+ "note": "",
+ "origin": {
+  "jira": "CBRD-29656",
+  "finding": "self-review contract suite",
+  "reviewed_head": "d2dff947a",
+  "date": "2027-01-01",
+  "pr": 9706
+ },
+ "requires": [
+  "pt_data_type_to_db_domain"
+ ]
+}
