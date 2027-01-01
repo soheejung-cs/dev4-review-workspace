@@ -1,0 +1,12 @@
+{
+ "name": "fk invalid error -- btree_set_fk_invalid_error () prints a multi-column foreign key value in the domain it was built with, not in that of the parent index the search left in it",
+ "file": "src/storage/btree.c",
+ "mode": "server",
+ "seams": [],
+ "test": "test.cpp",
+ "watch": ["src/object/object_primitive.h"],
+ "fakes": "pr_valstring (records the domain of the key it prints), er_set (records the two arguments), db_private_free (counts)",
+ "note": "",
+ "origin": {"pr": 9704, "jira": "CBRD-29649", "finding": "self-review contract suite", "reviewed_head": "56823b439", "date": "2027-01-01"},
+ "requires": ["btree_set_fk_invalid_error"]
+}
